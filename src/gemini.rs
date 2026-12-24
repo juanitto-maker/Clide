@@ -174,7 +174,12 @@ impl GeminiClient {
         let body: GeminiResponse = serde_json::from_str(&body_text)
             .context("Failed to parse Gemini response")?;
 
-        Ok(body.candidates[0].content.parts[0].text.clone())
+        Ok(body.candidates.first()
+            .context("No response candidates from Gemini")?
+            .content.parts.first()
+            .context("Empty response parts from Gemini")?
+            .text
+            .clone())
     }
 }
 

@@ -102,7 +102,7 @@ impl Memory {
                 if let Some(resp) = conv.response {
                     // Truncate long responses in context to save tokens
                     let trimmed = if resp.len() > 500 {
-                        format!("{}…", &resp[..500])
+                        format!("{}…", crate::truncate_utf8(&resp, 500))
                     } else {
                         resp
                     };

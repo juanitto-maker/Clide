@@ -309,7 +309,7 @@ impl ProviderCascade {
         let status = resp.status().as_u16();
         let body_text = resp.text().await?;
         let raw: Value = serde_json::from_str(&body_text).unwrap_or_else(|_| {
-            json!({"error": {"message": format!("Non-JSON: {}", &body_text[..body_text.len().min(500)])}})
+            json!({"error": {"message": format!("Non-JSON: {}", crate::truncate_utf8(&body_text, 500))}})
         });
 
         if status != 200 {

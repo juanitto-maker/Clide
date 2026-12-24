@@ -323,6 +323,8 @@ pub fn spawn(config: Config, notify: NotifyChannel) -> tokio::task::JoinHandle<(
 
                 let started_at = Utc::now().timestamp();
                 let (success, output) = execute_task(task, &config).await;
+                // Redact before the output is stored or sent to the chat.
+                let output = crate::scrubber::scrub(&output, &config.secrets);
                 let finished_at = Utc::now().timestamp();
 
                 // Log to database
@@ -344,7 +346,7 @@ pub fn spawn(config: Config, notify: NotifyChannel) -> tokio::task::JoinHandle<(
                 let status = if success { "completed" } else { "FAILED" };
                 // Truncate output for notification to avoid flooding chat.
                 let truncated_output = if output.len() > 500 {
-                    format!("{}...", &output[..500])
+                    format!("{}...", crate::truncate_utf8(&output, 500))
                 } else {
                     output
                 };

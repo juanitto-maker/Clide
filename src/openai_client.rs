@@ -101,7 +101,7 @@ impl OpenAIClient {
             .context(format!("[{}] Failed to read response body", self.provider_name))?;
 
         let raw: Value = serde_json::from_str(&body_text).unwrap_or_else(|_| {
-            json!({"error": format!("Non-JSON response: {}", &body_text[..body_text.len().min(500)])})
+            json!({"error": format!("Non-JSON response: {}", crate::truncate_utf8(&body_text, 500))})
         });
 
         if status != 200 {
