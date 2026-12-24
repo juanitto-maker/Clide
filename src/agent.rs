@@ -23,7 +23,7 @@ use crate::executor::Executor;
 use crate::hosts;
 use crate::memory::Memory;
 use crate::output_utils;
-use crate::provider::ProviderCascade;
+use crate::provider::{CascadeToolCall, ProviderCascade};
 use crate::scrubber;
 use crate::search;
 use crate::skills::SkillManager;
@@ -250,6 +250,32 @@ pub struct Agent {
     secrets: HashMap<String, String>,
     /// Optional permanent context loaded from a markdown file at startup.
     context_file_content: Option<String>,
+}
+
+/// Give every tool call an id (some providers leave it out) so that each
+/// response can point back at its call.
+fn with_call_ids(mut calls: Vec<CascadeToolCall>, step: usize) -> Vec<CascadeToolCall> {
+    for (i, call) in calls.iter_mut().enumerate() {
+        if call.id.is_empty() {
+            call.id = format!("call_{step}_{i}");
+        }
+    }
+    calls
+}
+
+/// The assistant turn that records the model's tool calls (OpenAI format).
+fn assistant_tool_turn(calls: &[CascadeToolCall]) -> Value {
+    let list: Vec<Value> = calls
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "type": "function",
+                "function": {"name": c.function_name, "arguments": c.arguments}
+            })
+        })
+        .collect();
+    json!({"role": "assistant", "content": null, "tool_calls": list})
 }
 
 impl Agent {
@@ -566,191 +592,195 @@ impl Agent {
 
             // — Function call branch —
             if !response.tool_calls.is_empty() {
-                let tc = &response.tool_calls[0]; // Process first tool call
-                let fn_name = &tc.function_name;
-                let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
-                let tool_call_id = tc.id.clone();
+                let calls = with_call_ids(response.tool_calls.clone(), step);
 
-                // Record assistant turn with tool_calls in OpenAI format
-                conversation.push(json!({
-                    "role": "assistant",
-                    "content": null,
-                    "tool_calls": [{
-                        "id": &tool_call_id,
-                        "type": "function",
-                        "function": {
-                            "name": fn_name,
-                            "arguments": tc.arguments
-                        }
-                    }]
-                }));
+                // One assistant turn lists every tool call (OpenAI format).
+                conversation.push(assistant_tool_turn(&calls));
 
-                match fn_name.as_str() {
-                    "run_skill" => {
-                        let skill_name = args["name"].as_str().unwrap_or("").to_string();
-                        let params: HashMap<String, String> = args["params"]
-                            .as_object()
-                            .map(|m| {
-                                m.iter()
-                                    .filter_map(|(k, v)| {
-                                        v.as_str().map(|s| (k.clone(), s.to_string()))
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
+                // Models often ask for several calls at once: run all, in order.
+                for tc in &calls {
+                    let fn_name = &tc.function_name;
+                    let args: Value =
+                        serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                    let tool_call_id = tc.id.clone();
 
-                        info!("Agent running skill '{}' with params: {:?}", skill_name, params);
-                        Self::send_progress(
-                            &progress,
-                            format!("[skill] {}", skill_name),
-                        )
-                        .await;
-
-                        let output = self.execute_skill(&skill_name, &params, &progress).await;
-                        let (output_str, exit_code) = match output {
-                            Ok(s) => (s, 0i32),
-                            Err(e) => (format!("Skill error: {}", e), -1),
-                        };
-
-                        // Redact before truncating, so no half secret survives.
-                        let output_str = scrubber::scrub_for_model(&output_str, &self.secrets);
-                        let processed = output_utils::preprocess_output(&output_str, MAX_OUTPUT_BYTES);
-
-                        let output_for_model = if exit_code != 0 {
-                            wrap_error_reflection(&processed, exit_code)
-                        } else {
-                            processed
-                        };
-
-                        conversation.push(self.tool_result(&tool_call_id, "run_skill", &output_for_model));
+                    // Every call still needs an answer after /stop.
+                    if self.cancelled.load(Ordering::SeqCst) {
+                        conversation.push(self.tool_result(
+                            &tool_call_id,
+                            fn_name,
+                            "Not run: the task was stopped.",
+                        ));
+                        continue;
                     }
 
-                    "web_search" => {
-                        let query = args["query"].as_str().unwrap_or("").to_string();
+                    match fn_name.as_str() {
+                        "run_skill" => {
+                            let skill_name = args["name"].as_str().unwrap_or("").to_string();
+                            let params: HashMap<String, String> = args["params"]
+                                .as_object()
+                                .map(|m| {
+                                    m.iter()
+                                        .filter_map(|(k, v)| {
+                                            v.as_str().map(|s| (k.clone(), s.to_string()))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
 
-                        info!("Agent searching web: {}", query);
-                        Self::send_progress(
-                            &progress,
-                            format!("[search] {}", query),
-                        )
-                        .await;
+                            info!("Agent running skill '{}' with params: {:?}", skill_name, params);
+                            Self::send_progress(
+                                &progress,
+                                format!("[skill] {}", skill_name),
+                            )
+                            .await;
 
-                        let search_client = Client::new();
-                        let search_timeout = Duration::from_secs(30);
-                        let output = match timeout(
-                            search_timeout,
-                            search::search(&search_client, &query),
-                        )
-                        .await
-                        {
-                            Ok(Ok(results)) => {
-                                let formatted = search::format_results(&results);
-                                Self::send_progress(
-                                    &progress,
-                                    format!("  {} result(s)", results.len()),
-                                )
-                                .await;
-                                formatted
-                            }
-                            Ok(Err(e)) => {
-                                let err = format!("Search error: {}", e);
-                                Self::send_progress(&progress, format!("  ✗ {}", err)).await;
-                                err
-                            }
-                            Err(_) => {
-                                let err = "Search timed out after 30s".to_string();
-                                Self::send_progress(&progress, format!("  ✗ {}", err)).await;
-                                err
-                            }
-                        };
+                            let output = self.execute_skill(&skill_name, &params, &progress).await;
+                            let (output_str, exit_code) = match output {
+                                Ok(s) => (s, 0i32),
+                                Err(e) => (format!("Skill error: {}", e), -1),
+                            };
 
-                        let output = scrubber::scrub_for_model(&output, &self.secrets);
-                        let truncated = truncate_utf8(&output, MAX_OUTPUT_BYTES);
-                        conversation.push(self.tool_result(&tool_call_id, "web_search", truncated));
-                    }
+                            // Redact before truncating, so no half secret survives.
+                            let output_str = scrubber::scrub_for_model(&output_str, &self.secrets);
+                            let processed = output_utils::preprocess_output(&output_str, MAX_OUTPUT_BYTES);
 
-                    _ => {
-                        // Default: run_command
-                        let cmd = args["command"].as_str().unwrap_or("").to_string();
-
-                        info!("Agent running command: {}", cmd);
-                        Self::send_progress(&progress, format!("$ {}", cmd)).await;
-
-                        let (live_tx, live_rx) = tokio::sync::mpsc::channel::<String>(64);
-                        let stream_progress = progress.clone();
-                        let stream_forwarder = tokio::spawn(async move {
-                            Self::forward_live_output(live_rx, &stream_progress).await;
-                        });
-
-                        let cmd_timeout = Duration::from_secs(self.command_timeout);
-                        // Host nicknames are filled in here, on this machine.
-                        let resolved = self.executor.resolve_hosts(&cmd);
-                        let exec_result = match timeout(
-                            cmd_timeout,
-                            self.executor.execute_streaming(&resolved, Some(live_tx)),
-                        )
-                        .await
-                        {
-                            Ok(Ok(r)) => {
-                                let _ = stream_forwarder.await;
-                                r
-                            }
-                            Ok(Err(e)) => {
-                                stream_forwarder.abort();
-                                let err = format!("Command error: {}", e);
-                                Self::send_progress(&progress, format!("  ✗ {}", err)).await;
-                                conversation.push(self.tool_result(&tool_call_id, "run_command", &err));
-                                continue;
-                            }
-                            Err(_) => {
-                                stream_forwarder.abort();
-                                let err = format!("Command timed out after {}s", self.command_timeout);
-                                Self::send_progress(&progress, format!("  ✗ {}", err)).await;
-                                conversation.push(self.tool_result(&tool_call_id, "run_command", &err));
-                                continue;
-                            }
-                        };
-
-                        let exit_code = exec_result.exit_code;
-                        let raw_output = exec_result.output();
-
-                        let preview = if raw_output.len() > MAX_PREVIEW_BYTES {
-                            format!("{}…", truncate_utf8(&raw_output, MAX_PREVIEW_BYTES))
-                        } else {
-                            raw_output.clone()
-                        };
-                        Self::send_progress(
-                            &progress,
-                            format!("  exit:{} {}", exit_code, preview),
-                        )
-                        .await;
-
-                        let for_model = scrubber::scrub_for_model(&raw_output, &self.secrets);
-                        let processed = output_utils::preprocess_output(&for_model, MAX_OUTPUT_BYTES);
-
-                        // Blocked command workaround: provide actionable alternatives
-                        let output_for_model = if exit_code != 0 {
-                            let raw = processed.clone();
-                            if raw.contains("blocked pattern") || raw.contains("blocked command") {
-                                format!(
-                                    "Command was BLOCKED by Clide's safety filter.\n\
-                                     Output: {}\n\n\
-                                     [WORKAROUND REQUIRED: The command matched a dangerous pattern.\n\
-                                     Try alternative approaches:\n\
-                                     - Instead of 'rm -rf /path', use 'find /path -delete'\n\
-                                     - Instead of 'rm -rf', remove files individually or use 'find ... -exec rm {{}}\n\
-                                     - For system operations, use more targeted commands\n\
-                                     Do NOT retry the same command — it will be blocked again.]",
-                                    raw
-                                )
-                            } else {
+                            let output_for_model = if exit_code != 0 {
                                 wrap_error_reflection(&processed, exit_code)
-                            }
-                        } else {
-                            processed
-                        };
+                            } else {
+                                processed
+                            };
 
-                        conversation.push(self.tool_result(&tool_call_id, "run_command", &output_for_model));
+                            conversation.push(self.tool_result(&tool_call_id, fn_name, &output_for_model));
+                        }
+
+                        "web_search" => {
+                            let query = args["query"].as_str().unwrap_or("").to_string();
+
+                            info!("Agent searching web: {}", query);
+                            Self::send_progress(
+                                &progress,
+                                format!("[search] {}", query),
+                            )
+                            .await;
+
+                            let search_client = Client::new();
+                            let search_timeout = Duration::from_secs(30);
+                            let output = match timeout(
+                                search_timeout,
+                                search::search(&search_client, &query),
+                            )
+                            .await
+                            {
+                                Ok(Ok(results)) => {
+                                    let formatted = search::format_results(&results);
+                                    Self::send_progress(
+                                        &progress,
+                                        format!("  {} result(s)", results.len()),
+                                    )
+                                    .await;
+                                    formatted
+                                }
+                                Ok(Err(e)) => {
+                                    let err = format!("Search error: {}", e);
+                                    Self::send_progress(&progress, format!("  ✗ {}", err)).await;
+                                    err
+                                }
+                                Err(_) => {
+                                    let err = "Search timed out after 30s".to_string();
+                                    Self::send_progress(&progress, format!("  ✗ {}", err)).await;
+                                    err
+                                }
+                            };
+
+                            let output = scrubber::scrub_for_model(&output, &self.secrets);
+                            let truncated = truncate_utf8(&output, MAX_OUTPUT_BYTES);
+                            conversation.push(self.tool_result(&tool_call_id, fn_name, truncated));
+                        }
+
+                        _ => {
+                            // Default: run_command
+                            let cmd = args["command"].as_str().unwrap_or("").to_string();
+
+                            info!("Agent running command: {}", cmd);
+                            Self::send_progress(&progress, format!("$ {}", cmd)).await;
+
+                            let (live_tx, live_rx) = tokio::sync::mpsc::channel::<String>(64);
+                            let stream_progress = progress.clone();
+                            let stream_forwarder = tokio::spawn(async move {
+                                Self::forward_live_output(live_rx, &stream_progress).await;
+                            });
+
+                            let cmd_timeout = Duration::from_secs(self.command_timeout);
+                            // Host nicknames are filled in here, on this machine.
+                            let resolved = self.executor.resolve_hosts(&cmd);
+                            let exec_result = match timeout(
+                                cmd_timeout,
+                                self.executor.execute_streaming(&resolved, Some(live_tx)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(r)) => {
+                                    let _ = stream_forwarder.await;
+                                    r
+                                }
+                                Ok(Err(e)) => {
+                                    stream_forwarder.abort();
+                                    let err = format!("Command error: {}", e);
+                                    Self::send_progress(&progress, format!("  ✗ {}", err)).await;
+                                    conversation.push(self.tool_result(&tool_call_id, fn_name, &err));
+                                    continue;
+                                }
+                                Err(_) => {
+                                    stream_forwarder.abort();
+                                    let err = format!("Command timed out after {}s", self.command_timeout);
+                                    Self::send_progress(&progress, format!("  ✗ {}", err)).await;
+                                    conversation.push(self.tool_result(&tool_call_id, fn_name, &err));
+                                    continue;
+                                }
+                            };
+
+                            let exit_code = exec_result.exit_code;
+                            let raw_output = exec_result.output();
+
+                            let preview = if raw_output.len() > MAX_PREVIEW_BYTES {
+                                format!("{}…", truncate_utf8(&raw_output, MAX_PREVIEW_BYTES))
+                            } else {
+                                raw_output.clone()
+                            };
+                            Self::send_progress(
+                                &progress,
+                                format!("  exit:{} {}", exit_code, preview),
+                            )
+                            .await;
+
+                            let for_model = scrubber::scrub_for_model(&raw_output, &self.secrets);
+                            let processed = output_utils::preprocess_output(&for_model, MAX_OUTPUT_BYTES);
+
+                            // Blocked command workaround: provide actionable alternatives
+                            let output_for_model = if exit_code != 0 {
+                                let raw = processed.clone();
+                                if raw.contains("blocked pattern") || raw.contains("blocked command") {
+                                    format!(
+                                        "Command was BLOCKED by Clide's safety filter.\n\
+                                         Output: {}\n\n\
+                                         [WORKAROUND REQUIRED: The command matched a dangerous pattern.\n\
+                                         Try alternative approaches:\n\
+                                         - Instead of 'rm -rf /path', use 'find /path -delete'\n\
+                                         - Instead of 'rm -rf', remove files individually or use 'find ... -exec rm {{}}\n\
+                                         - For system operations, use more targeted commands\n\
+                                         Do NOT retry the same command — it will be blocked again.]",
+                                        raw
+                                    )
+                                } else {
+                                    wrap_error_reflection(&processed, exit_code)
+                                }
+                            } else {
+                                processed
+                            };
+
+                            conversation.push(self.tool_result(&tool_call_id, fn_name, &output_for_model));
+                        }
                     }
                 }
 

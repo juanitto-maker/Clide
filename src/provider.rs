@@ -500,13 +500,19 @@ fn openai_messages_to_gemini(messages: &[Value]) -> Vec<Value> {
                     // Try to match by tool_call_id in previous messages (best effort)
                     tool_call_id,
                 );
-                contents.push(json!({
-                    "role": "user",
-                    "parts": [{"functionResponse": {
-                        "name": name,
-                        "response": {"output": content}
-                    }}]
-                }));
+                let part = json!({"functionResponse": {
+                    "name": name,
+                    "response": {"output": content}
+                }});
+                // Gemini wants all answers to one turn's calls in one message.
+                match contents.last_mut() {
+                    Some(last) if last["parts"][0].get("functionResponse").is_some() => {
+                        if let Some(parts) = last["parts"].as_array_mut() {
+                            parts.push(part);
+                        }
+                    }
+                    _ => contents.push(json!({"role": "user", "parts": [part]})),
+                }
             }
             _ => {
                 // Unknown role — treat as user text
@@ -635,6 +641,21 @@ mod tests {
         assert_eq!(bad_seen.lock().unwrap().len(), 1);
         assert_eq!(cascade.take_notices().len(), 1);
         assert!(cascade.take_notices().is_empty());
+    }
+
+    #[test]
+    fn answers_to_parallel_calls_share_one_gemini_message() {
+        let call = |n: &str| json!({"id": n, "type": "function", "function": {"name": "run_command", "arguments": "{}"}});
+        let out = |n: &str| json!({"role": "tool", "tool_call_id": n, "name": "run_command", "content": n});
+        let contents = openai_messages_to_gemini(&[
+            json!({"role": "user", "content": "go"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [call("a"), call("b")]}),
+            out("a"),
+            out("b"),
+        ]);
+        assert_eq!(contents.len(), 3);
+        assert_eq!(contents[1]["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(contents[2]["parts"].as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]
