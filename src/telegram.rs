@@ -225,9 +225,11 @@ impl TelegramClient {
             .client
             .get(&url)
             .send()
-            .await?
+            .await
+            .map_err(reqwest::Error::without_url)?
             .json()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         if resp["ok"].as_bool() == Some(true) {
             let username = resp["result"]["username"]
@@ -273,9 +275,11 @@ impl TelegramClient {
             .client
             .get(&url)
             .send()
-            .await?
+            .await
+            .map_err(reqwest::Error::without_url)?
             .json()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         Ok(())
     }
 
@@ -302,7 +306,7 @@ impl TelegramClient {
             "[\"message\",\"callback_query\"]"
         );
 
-        let resp: GetUpdatesResponse = self.client.get(&url).send().await?.json().await?;
+        let resp: GetUpdatesResponse = self.client.get(&url).send().await.map_err(reqwest::Error::without_url)?.json().await.map_err(reqwest::Error::without_url)?;
 
         if !resp.ok {
             error!(
@@ -438,7 +442,7 @@ impl TelegramClient {
             "https://api.telegram.org/bot{}/getFile?file_id={}",
             self.token, file_id
         );
-        let resp: GetFileResponse = self.client.get(&url).send().await?.json().await?;
+        let resp: GetFileResponse = self.client.get(&url).send().await.map_err(reqwest::Error::without_url)?.json().await.map_err(reqwest::Error::without_url)?;
         if !resp.ok {
             return Err(anyhow::anyhow!("getFile returned ok=false for file_id={}", file_id));
         }
@@ -453,7 +457,7 @@ impl TelegramClient {
             "https://api.telegram.org/file/bot{}/{}",
             self.token, file_path
         );
-        let bytes = self.client.get(&url).send().await?.bytes().await?;
+        let bytes = self.client.get(&url).send().await.map_err(reqwest::Error::without_url)?.bytes().await.map_err(reqwest::Error::without_url)?;
         Ok(bytes.to_vec())
     }
 
@@ -478,9 +482,11 @@ impl TelegramClient {
             .post(&url)
             .json(&body)
             .send()
-            .await?
+            .await
+            .map_err(reqwest::Error::without_url)?
             .json()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         if !resp.ok {
             let desc = resp.description.as_deref().unwrap_or("unknown error");
@@ -503,7 +509,8 @@ impl TelegramClient {
                 "text": text,
             }))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         Ok(())
     }
 
@@ -529,9 +536,11 @@ impl TelegramClient {
             .post(&url)
             .json(&body)
             .send()
-            .await?
+            .await
+            .map_err(reqwest::Error::without_url)?
             .json()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if !resp.ok {
             let desc = resp.description.as_deref().unwrap_or("unknown error");
             return Err(anyhow::anyhow!("send_message_html failed: {}", desc));
@@ -559,7 +568,8 @@ impl TelegramClient {
                 "parse_mode": "HTML",
             }))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         Ok(())
     }
 
@@ -620,9 +630,11 @@ impl TelegramClient {
             .post(&url)
             .multipart(form)
             .send()
-            .await?
+            .await
+            .map_err(reqwest::Error::without_url)?
             .json()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         if !resp.ok {
             let desc = resp.description.as_deref().unwrap_or("unknown error");
@@ -665,9 +677,11 @@ impl TelegramClient {
             .post(&url)
             .json(&body)
             .send()
-            .await?
+            .await
+            .map_err(reqwest::Error::without_url)?
             .json()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if !resp.ok {
             let desc = resp.description.as_deref().unwrap_or("unknown error");
             return Err(anyhow::anyhow!("send_message_with_keyboard failed: {}", desc));
@@ -688,9 +702,11 @@ impl TelegramClient {
                 "callback_query_id": callback_query_id,
             }))
             .send()
-            .await?
+            .await
+            .map_err(reqwest::Error::without_url)?
             .json()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         Ok(())
     }
 }

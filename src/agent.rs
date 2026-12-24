@@ -560,6 +560,10 @@ impl Agent {
                 }
             };
 
+            for notice in self.cascade.take_notices() {
+                Self::send_progress(&progress, notice).await;
+            }
+
             // — Function call branch —
             if !response.tool_calls.is_empty() {
                 let tc = &response.tool_calls[0]; // Process first tool call

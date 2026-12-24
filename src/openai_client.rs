@@ -45,7 +45,7 @@ impl OpenAIClient {
         provider_name: String,
     ) -> Self {
         Self {
-            client: Client::new(),
+            client: crate::provider::llm_client(),
             api_key,
             api_base,
             model,

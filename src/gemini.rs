@@ -85,7 +85,7 @@ impl GeminiClient {
         system_prompt: String,
     ) -> Self {
         Self {
-            client: Client::new(),
+            client: crate::provider::llm_client(),
             api_key,
             model,
             temperature,
@@ -102,8 +102,8 @@ impl GeminiClient {
         );
 
         let url = format!(
-            "{}/{}:generateContent?key={}",
-            GEMINI_BASE_URL, self.model, self.api_key
+            "{}/{}:generateContent",
+            GEMINI_BASE_URL, self.model
         );
 
         let request = GeminiRequest {
@@ -118,7 +118,7 @@ impl GeminiClient {
             }),
         };
 
-        let resp = self.client.post(&url).json(&request).send().await?;
+        let resp = self.client.post(&url).header("x-goog-api-key", &self.api_key).json(&request).send().await?;
 
         let body_text = resp.text().await?;
 
@@ -147,8 +147,8 @@ impl GeminiClient {
 
     pub async fn generate(&self, prompt: &str) -> Result<String> {
         let url = format!(
-            "{}/{}:generateContent?key={}",
-            GEMINI_BASE_URL, self.model, self.api_key
+            "{}/{}:generateContent",
+            GEMINI_BASE_URL, self.model
         );
 
         let request = GeminiRequest {
@@ -161,7 +161,7 @@ impl GeminiClient {
             system_instruction: None,
         };
 
-        let resp = self.client.post(&url).json(&request).send().await?;
+        let resp = self.client.post(&url).header("x-goog-api-key", &self.api_key).json(&request).send().await?;
         let body_text = resp.text().await?;
         
         // Try parse error first

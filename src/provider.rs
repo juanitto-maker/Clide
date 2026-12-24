@@ -9,8 +9,29 @@ use log::{info, warn};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::openai_client::OpenAIClient;
+
+/// HTTP client for model calls: a stalled provider must not hang a task forever.
+pub fn llm_client() -> Client {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .unwrap_or_default()
+}
+
+/// How long to try a provider last after it answered with `status`.
+fn cooldown_for(status: u16) -> Option<Duration> {
+    match status {
+        429 => Some(Duration::from_secs(60)),
+        401 | 403 | 404 => Some(Duration::from_secs(600)),
+        _ => None,
+    }
+}
 
 /// Wire format the provider speaks.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -57,6 +78,10 @@ fn default_rpd() -> u32 {
 /// The cascade: tries providers in order, falls through on errors.
 pub struct ProviderCascade {
     providers: Vec<ProviderEntry>,
+    /// Providers already reported to the user as broken.
+    reported: Mutex<HashSet<String>>,
+    /// Warnings waiting to be shown in the chat.
+    notices: Mutex<Vec<String>>,
 }
 
 struct ProviderEntry {
@@ -65,6 +90,17 @@ struct ProviderEntry {
     openai_client: Option<OpenAIClient>,
     /// Shared reqwest client for Gemini calls.
     http_client: Client,
+    /// Until then this provider is only tried after all the others.
+    cooling_until: Mutex<Option<Instant>>,
+}
+
+impl ProviderEntry {
+    fn is_cooling(&self, now: Instant) -> bool {
+        self.cooling_until
+            .lock()
+            .map(|t| t.is_some_and(|t| t > now))
+            .unwrap_or(false)
+    }
 }
 
 /// Unified response from any provider, already in a format the agent can use.
@@ -110,7 +146,8 @@ impl ProviderCascade {
                 ProviderEntry {
                     config: c,
                     openai_client,
-                    http_client: Client::new(),
+                    http_client: llm_client(),
+                    cooling_until: Mutex::new(None),
                 }
             })
             .collect::<Vec<_>>();
@@ -129,7 +166,19 @@ impl ProviderCascade {
             );
         }
 
-        Self { providers }
+        Self {
+            providers,
+            reported: Mutex::new(HashSet::new()),
+            notices: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Take the warnings collected since the last call.
+    pub fn take_notices(&self) -> Vec<String> {
+        self.notices
+            .lock()
+            .map(|mut n| std::mem::take(&mut *n))
+            .unwrap_or_default()
     }
 
     /// Return the number of active providers.
@@ -159,9 +208,15 @@ impl ProviderCascade {
         messages: &[Value],
         tools: &[Value],
     ) -> Result<CascadeResponse> {
-        let mut last_error: Option<anyhow::Error> = None;
+        let mut failures: Vec<String> = Vec::new();
 
-        for entry in &self.providers {
+        // Providers that recently refused us go to the back of the queue; they
+        // are never skipped outright.
+        let now = Instant::now();
+        let mut order: Vec<&ProviderEntry> = self.providers.iter().collect();
+        order.sort_by_key(|p| p.is_cooling(now));
+
+        for entry in order {
             let result = match entry.config.api_type {
                 ApiType::OpenAI => {
                     self.call_openai(entry, system_prompt, messages, tools)
@@ -173,50 +228,53 @@ impl ProviderCascade {
                 }
             };
 
+            let name = &entry.config.name;
             match result {
+                Ok(resp) if resp.status == 200 => {
+                    if let Ok(mut until) = entry.cooling_until.lock() {
+                        *until = None;
+                    }
+                    return Ok(resp);
+                }
                 Ok(resp) => {
-                    if resp.status == 200 {
-                        return Ok(resp);
-                    }
-                    // Cascade on retryable errors
-                    match resp.status {
-                        429 => {
-                            warn!(
-                                "[{}] Rate limited (429), trying next provider",
-                                entry.config.name
-                            );
-                        }
-                        401 | 403 => {
-                            warn!(
-                                "[{}] Auth error ({}), trying next provider",
-                                entry.config.name, resp.status
-                            );
-                        }
-                        s if s >= 500 => {
-                            warn!(
-                                "[{}] Server error ({}), trying next provider",
-                                entry.config.name, resp.status
-                            );
-                        }
-                        _ => {
-                            // Non-retryable client error — still cascade but log
-                            warn!(
-                                "[{}] HTTP {}, trying next provider",
-                                entry.config.name, resp.status
-                            );
+                    warn!("[{}] HTTP {}, trying next provider", name, resp.status);
+                    if let Some(pause) = cooldown_for(resp.status) {
+                        if let Ok(mut until) = entry.cooling_until.lock() {
+                            *until = Some(Instant::now() + pause);
                         }
                     }
-                    last_error =
-                        Some(anyhow::anyhow!("[{}] HTTP {}", entry.config.name, resp.status));
+                    if matches!(resp.status, 401 | 403 | 404) {
+                        self.report_once(name, resp.status);
+                    }
+                    failures.push(format!("{}: HTTP {}", name, resp.status));
                 }
                 Err(e) => {
-                    warn!("[{}] Request failed: {}, trying next provider", entry.config.name, e);
-                    last_error = Some(e);
+                    warn!("[{}] Request failed: {}, trying next provider", name, e);
+                    failures.push(format!("{}: {}", name, e));
                 }
             }
         }
 
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No providers configured")))
+        if failures.is_empty() {
+            return Err(anyhow::anyhow!("No providers configured"));
+        }
+        Err(anyhow::anyhow!("All AI providers failed — {}", failures.join("; ")))
+    }
+
+    /// Queue one chat warning per provider with a bad key or a dead model.
+    fn report_once(&self, name: &str, status: u16) {
+        let first = self
+            .reported
+            .lock()
+            .map(|mut r| r.insert(name.to_string()))
+            .unwrap_or(false);
+        if first {
+            if let Ok(mut notices) = self.notices.lock() {
+                notices.push(format!(
+                    "⚠️ {name} refused the request (HTTP {status}). Check its API key and model in config.yaml."
+                ));
+            }
+        }
     }
 
     /// Call a Gemini-only endpoint for non-tool calls (reflection, fact extraction, summaries).
@@ -275,11 +333,11 @@ impl ProviderCascade {
         messages: &[Value],
         tools: &[Value],
     ) -> Result<CascadeResponse> {
+        // The key goes in a header: error messages and logs print the URL.
         let url = format!(
-            "{}/models/{}:generateContent?key={}",
+            "{}/models/{}:generateContent",
             entry.config.api_base.trim_end_matches('/'),
-            entry.config.model,
-            entry.config.api_key
+            entry.config.model
         );
 
         // Convert OpenAI messages → Gemini contents
@@ -302,6 +360,7 @@ impl ProviderCascade {
         let resp = entry
             .http_client
             .post(&url)
+            .header("x-goog-api-key", &entry.config.api_key)
             .json(&body)
             .send()
             .await?;
@@ -355,8 +414,10 @@ impl ProviderCascade {
                     arguments,
                 });
             }
-            if let Some(t) = part.get("text") {
-                text = t.as_str().map(|s| s.to_string());
+            if part.get("thought").and_then(Value::as_bool) != Some(true) {
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    text.get_or_insert_with(String::new).push_str(t);
+                }
             }
         }
 
@@ -487,4 +548,101 @@ fn parse_data_url(url: &str) -> Option<(String, String)> {
     }
     let data = &after_semi[7..];
     Some((mime.to_string(), data.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A one-route HTTP server.  Records each request head.
+    async fn mock(status: u16, body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                // Read the head, then as much body as it announces.
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    data.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&data).to_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len: usize = text
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if data.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&data).to_string());
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        (base, seen)
+    }
+
+    fn gemini(name: &str, base: &str) -> ProviderConfig {
+        ProviderConfig {
+            name: name.to_string(),
+            api_type: ApiType::Gemini,
+            api_base: base.to_string(),
+            api_key: "test-key-value".to_string(),
+            model: "m".to_string(),
+            rpm_limit: 0,
+            rpd_limit: 0,
+        }
+    }
+
+    const TWO_PARTS: &str =
+        r#"{"candidates":[{"content":{"parts":[{"text":"one "},{"text":"two"}]}}]}"#;
+
+    #[tokio::test]
+    async fn key_travels_in_a_header_and_all_text_parts_are_kept() {
+        let (base, seen) = mock(200, TWO_PARTS).await;
+        let cascade = ProviderCascade::new(vec![gemini("G", &base)]);
+        let resp = cascade.call("sys", &[], &[]).await.unwrap();
+        assert_eq!(resp.text.as_deref(), Some("one two"));
+        let request = seen.lock().unwrap()[0].clone();
+        assert!(request.to_lowercase().contains("x-goog-api-key: test-key-value"));
+        assert!(!request.lines().next().unwrap().contains("test-key-value"));
+    }
+
+    #[tokio::test]
+    async fn refused_provider_is_reported_once_and_then_tried_last() {
+        let (bad, bad_seen) = mock(401, "{}").await;
+        let (good, _) = mock(200, TWO_PARTS).await;
+        let cascade = ProviderCascade::new(vec![gemini("Bad", &bad), gemini("Good", &good)]);
+        for _ in 0..3 {
+            assert_eq!(cascade.call("s", &[], &[]).await.unwrap().provider_name, "Good");
+        }
+        assert_eq!(bad_seen.lock().unwrap().len(), 1);
+        assert_eq!(cascade.take_notices().len(), 1);
+        assert!(cascade.take_notices().is_empty());
+    }
+
+    #[tokio::test]
+    async fn error_lists_every_provider() {
+        let (a, _) = mock(429, "{}").await;
+        let (b, _) = mock(500, "{}").await;
+        let cascade = ProviderCascade::new(vec![gemini("A", &a), gemini("B", &b)]);
+        let err = cascade.call("s", &[], &[]).await.unwrap_err().to_string();
+        assert!(err.contains("A: HTTP 429") && err.contains("B: HTTP 500"), "{err}");
+    }
 }

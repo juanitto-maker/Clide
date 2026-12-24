@@ -1,7 +1,6 @@
 use dotenvy::from_path;
 use std::env;
 use std::path::PathBuf;
-use reqwest::Client;
 use serde_json::json;
 use std::io::{self, Write};
 use colored::*;
@@ -647,17 +646,20 @@ async fn run_bot() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Call Gemini API and return text response
 async fn call_gemini(api_key: &str, prompt: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let client = Client::new();
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={}",
-        api_key
-    );
+    let client = clide::provider::llm_client();
+    let url =
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
 
     let body = json!({
         "contents": [{"parts": [{"text": prompt}]}]
     });
 
-    let res = client.post(url).json(&body).send().await?;
+    let res = client
+        .post(url)
+        .header("x-goog-api-key", api_key)
+        .json(&body)
+        .send()
+        .await?;
     let json: serde_json::Value = res.json().await?;
 
     if let Some(text) = json["candidates"][0]["content"]["parts"][0]["text"].as_str() {
