@@ -53,6 +53,20 @@ pub fn scrub(text: &str, secrets: &HashMap<String, String>) -> String {
     output
 }
 
+/// `scrub` for text that is about to be sent to an AI provider.  SSH user names
+/// and ports are left in: they are everyday words ("ubuntu", "admin") that
+/// appear all over command output and would make it unreadable.
+pub fn scrub_for_model(text: &str, secrets: &HashMap<String, String>) -> String {
+    let secrets = secrets
+        .iter()
+        .filter(|(k, _)| {
+            !(crate::executor::is_host_key(k) && (k.ends_with("_USER") || k.ends_with("_PORT")))
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    scrub(text, &secrets)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,6 +107,17 @@ mod tests {
         let secrets = map(&[("GEMINI_API_KEY", "AIzaSyXXXXXXXXXX")]);
         let result = scrub("Platform: telegram", &secrets);
         assert_eq!(result, "Platform: telegram");
+    }
+
+    #[test]
+    fn model_text_keeps_user_names_but_not_addresses_or_keys() {
+        let secrets = map(&[
+            ("HOST_PROD_USER", "ubuntu"),
+            ("HOST_PROD_IP", "10.9.8.7"),
+            ("GROQ_API_KEY", "gsk_test_value"),
+        ]);
+        let result = scrub_for_model("ubuntu@10.9.8.7 gsk_test_value", &secrets);
+        assert_eq!(result, "ubuntu@*** ***");
     }
 
     #[test]

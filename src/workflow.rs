@@ -76,7 +76,8 @@ impl WorkflowExecutor {
                 command = command.replace(&format!("{{{{{}}}}}", key), value);
             }
 
-            let res = self.executor.execute(&command).await?;
+            let env = self.executor.secrets_named_in([step.command.as_str()]);
+            let res = self.executor.execute_with_env(&command, &env).await?;
             results.push((step.name.clone(), res.clone()));
             executed_steps.push(step);
 
@@ -108,7 +109,8 @@ impl WorkflowExecutor {
                     cmd = cmd.replace(&format!("{{{{{}}}}}", k), v);
                 }
                 info!("Rolling back step: {}", step.name);
-                let _ = self.executor.execute(&cmd).await;
+                let env = self.executor.secrets_named_in([rollback_cmd.as_str()]);
+                let _ = self.executor.execute_with_env(&cmd, &env).await;
             }
         }
         Ok(())

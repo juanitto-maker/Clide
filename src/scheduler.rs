@@ -206,7 +206,9 @@ async fn execute_task(
     if let Some(ref cmd) = task.command {
         // Raw shell command
         let executor = Executor::new(config.clone());
-        match executor.execute(cmd).await {
+        // The owner wrote this command, so it gets the secrets it names.
+        let env = executor.secrets_named_in([cmd.as_str()]);
+        match executor.execute_with_env(cmd, &env).await {
             Ok(result) => {
                 let output = result.output();
                 (result.success(), output)

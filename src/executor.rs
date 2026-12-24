@@ -3,6 +3,7 @@
 // ============================================
 
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
@@ -12,6 +13,7 @@ use tracing::{debug, error, warn};
 use regex::Regex;
 
 use crate::config::Config;
+use crate::scrubber;
 
 /// Maximum length for a single line sent to the live output channel.
 /// Lines longer than this are truncated for display (full output still captured).
@@ -22,6 +24,36 @@ const MAX_LINE_DISPLAY_BYTES: usize = 4096;
 const MAX_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 /// Stderr gets a smaller cap — it's rarely useful in bulk.
 const MAX_STDERR_BYTES: usize = 512 * 1024;
+
+/// Variables a command inherits from Clide's own environment.  Everything else
+/// (API keys, bot tokens, passwords) is kept out of the child shell.  Besides
+/// the basics these are what Termux, ssh, systemctl --user and proxies need.
+const SAFE_ENV_VARS: &[&str] = &[
+    "PATH", "PREFIX", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TERM", "TZ",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "BOOTCLASSPATH", "DEX2OATBOOTCLASSPATH",
+    "EXTERNAL_STORAGE", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "GNUPGHOME",
+    "PASSWORD_STORE_DIR", "http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY",
+    "HTTPS_PROXY", "NO_PROXY",
+];
+const SAFE_ENV_PREFIXES: &[&str] = &["LC_", "XDG_", "TERMUX_", "ANDROID_"];
+
+/// SSH connection details from hosts.yaml (or HOST_* secrets): the model may use
+/// these by name, unlike every other secret.
+pub fn is_host_key(key: &str) -> bool {
+    key.starts_with("HOST_")
+        && (["_IP", "_USER", "_PORT", "_KEY_PATH"].iter().any(|s| key.ends_with(s))
+            || key == "HOST_SSH_KEY")
+}
+
+/// True when `name` occurs in `text` as a whole word.
+fn names(text: &str, name: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    !name.is_empty()
+        && text.match_indices(name).any(|(i, _)| {
+            !text[..i].chars().next_back().is_some_and(word)
+                && !text[i + name.len()..].chars().next().is_some_and(word)
+        })
+}
 
 #[derive(Debug, Clone)]
 pub struct Executor {
@@ -71,31 +103,41 @@ impl Executor {
         Self { config, blocked_regexes }
     }
 
-    pub async fn execute(&self, command_str: &str) -> Result<ExecutionResult> {
-        let start = std::time::Instant::now();
+    /// The secrets a skill (or a command the owner wrote) mentions by name.
+    pub fn secrets_named_in<'a>(
+        &self,
+        texts: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, String> {
+        let texts: Vec<&str> = texts.into_iter().collect();
+        self.config
+            .secrets
+            .iter()
+            .filter(|(k, _)| texts.iter().any(|t| names(t, k)))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
 
-        for blocked in &self.config.blocked_commands {
-            if command_str.contains(blocked) {
-                error!("Blocked command attempt (substring): {}", command_str);
-                return Err(anyhow::anyhow!(
-                    "Command contains blocked pattern: {}",
-                    blocked
-                ));
+    /// The SSH host variables mentioned in `text`, and nothing else.
+    pub fn host_env(&self, text: &str) -> HashMap<String, String> {
+        let mut env = self.secrets_named_in([text]);
+        env.retain(|k, _| is_host_key(k));
+        env
+    }
+
+    /// Fill in `${HOST_<NICK>_*}` placeholders, so the model can address a host
+    /// without ever being told its address.
+    pub fn resolve_hosts(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for (k, v) in &self.config.secrets {
+            if is_host_key(k) {
+                out = out.replace(&format!("${{{}}}", k), v);
             }
         }
+        out
+    }
 
-        for re in &self.blocked_regexes {
-            if re.is_match(command_str) {
-                error!("Blocked command attempt (regex): {}", command_str);
-                return Err(anyhow::anyhow!(
-                    "Command matches blocked regex pattern: {}",
-                    re.as_str()
-                ));
-            }
-        }
-
-        debug!("Executing command: {}", command_str);
-
+    /// A `sh -c` command with a clean environment plus `extra_env`.
+    fn shell(&self, command_str: &str, extra_env: &HashMap<String, String>) -> Command {
         // Always set a valid CWD so the child shell never fails with
         // "getcwd() failed: No such file or directory" (common on Termux
         // when the process was started from an inaccessible directory).
@@ -108,18 +150,75 @@ impl Executor {
         let safe_tmp = std::env::var("TMPDIR")
             .unwrap_or_else(|_| format!("{}/.clide/tmp", home_dir));
 
-        let mut child = Command::new("sh")
-            .arg("-c")
+        let inherited = std::env::vars_os().filter(|(name, _)| {
+            name.to_str().is_some_and(|n| {
+                (SAFE_ENV_VARS.contains(&n)
+                    || SAFE_ENV_PREFIXES.iter().any(|p| n.starts_with(p)))
+                    && !self.config.secrets.contains_key(n)
+            })
+        });
+
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
             .arg(command_str)
             .current_dir(&home_dir)
+            .env_clear()
+            .envs(inherited)
             .env("HOME", &home_dir)
             .env("TMPDIR", &safe_tmp)
             .env("TEMPDIR", &safe_tmp)
             .env("TMP", &safe_tmp)
             .env("TEMP", &safe_tmp)
-            .envs(self.config.secrets.iter())
+            .envs(extra_env)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    /// A command as it may be written to the log.
+    fn redacted(&self, command_str: &str) -> String {
+        scrubber::scrub(command_str, &self.config.secrets)
+    }
+
+    /// Run a command the AI wrote: its environment holds no secrets, only the
+    /// SSH host variables it names.
+    pub async fn execute(&self, command_str: &str) -> Result<ExecutionResult> {
+        let env = self.host_env(command_str);
+        self.execute_with_env(command_str, &env).await
+    }
+
+    /// Like `execute`, with the given variables added to the environment.
+    pub async fn execute_with_env(
+        &self,
+        command_str: &str,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<ExecutionResult> {
+        let start = std::time::Instant::now();
+
+        for blocked in &self.config.blocked_commands {
+            if command_str.contains(blocked) {
+                error!("Blocked command attempt (substring): {}", self.redacted(command_str));
+                return Err(anyhow::anyhow!(
+                    "Command contains blocked pattern: {}",
+                    blocked
+                ));
+            }
+        }
+
+        for re in &self.blocked_regexes {
+            if re.is_match(command_str) {
+                error!("Blocked command attempt (regex): {}", self.redacted(command_str));
+                return Err(anyhow::anyhow!(
+                    "Command matches blocked regex pattern: {}",
+                    re.as_str()
+                ));
+            }
+        }
+
+        debug!("Executing command: {}", self.redacted(command_str));
+
+        let mut child = self
+            .shell(command_str, extra_env)
             .spawn()
             .context("Failed to spawn command")?;
 
@@ -142,7 +241,7 @@ impl Executor {
 
         let mut stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
         if stdout_truncated {
-            warn!("stdout truncated at {} MB for: {}", MAX_STDOUT_BYTES / 1024 / 1024, command_str);
+            warn!("stdout truncated at {} MB for: {}", MAX_STDOUT_BYTES / 1024 / 1024, self.redacted(command_str));
             stdout.push_str(&format!(
                 "\n[output truncated at {} MB]",
                 MAX_STDOUT_BYTES / 1024 / 1024
@@ -176,10 +275,21 @@ impl Executor {
         command_str: &str,
         live_output: Option<Sender<String>>,
     ) -> Result<ExecutionResult> {
+        let env = self.host_env(command_str);
+        self.execute_streaming_with_env(command_str, &env, live_output).await
+    }
+
+    /// Like `execute_streaming`, with the given variables added to the environment.
+    pub async fn execute_streaming_with_env(
+        &self,
+        command_str: &str,
+        extra_env: &HashMap<String, String>,
+        live_output: Option<Sender<String>>,
+    ) -> Result<ExecutionResult> {
         // If no live_output channel, just fall back to the regular method.
         let live_tx = match live_output {
             Some(tx) => tx,
-            None => return self.execute(command_str).await,
+            None => return self.execute_with_env(command_str, extra_env).await,
         };
 
         let start = std::time::Instant::now();
@@ -187,7 +297,7 @@ impl Executor {
         // ── Blocked command checks (same as execute()) ───────────────────
         for blocked in &self.config.blocked_commands {
             if command_str.contains(blocked) {
-                error!("Blocked command attempt (substring): {}", command_str);
+                error!("Blocked command attempt (substring): {}", self.redacted(command_str));
                 return Err(anyhow::anyhow!(
                     "Command contains blocked pattern: {}",
                     blocked
@@ -196,7 +306,7 @@ impl Executor {
         }
         for re in &self.blocked_regexes {
             if re.is_match(command_str) {
-                error!("Blocked command attempt (regex): {}", command_str);
+                error!("Blocked command attempt (regex): {}", self.redacted(command_str));
                 return Err(anyhow::anyhow!(
                     "Command matches blocked regex pattern: {}",
                     re.as_str()
@@ -204,24 +314,10 @@ impl Executor {
             }
         }
 
-        debug!("Executing command (streaming): {}", command_str);
+        debug!("Executing command (streaming): {}", self.redacted(command_str));
 
-        let home_dir = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
-        let safe_tmp = std::env::var("TMPDIR")
-            .unwrap_or_else(|_| format!("{}/.clide/tmp", home_dir));
-
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(command_str)
-            .current_dir(&home_dir)
-            .env("HOME", &home_dir)
-            .env("TMPDIR", &safe_tmp)
-            .env("TEMPDIR", &safe_tmp)
-            .env("TMP", &safe_tmp)
-            .env("TEMP", &safe_tmp)
-            .envs(self.config.secrets.iter())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+        let mut child = self
+            .shell(command_str, extra_env)
             .spawn()
             .context("Failed to spawn command")?;
 
@@ -337,7 +433,7 @@ impl Executor {
             warn!(
                 "stdout truncated at {} MB for: {}",
                 MAX_STDOUT_BYTES / 1024 / 1024,
-                command_str
+                self.redacted(command_str)
             );
             stdout.push_str(&format!(
                 "\n[output truncated at {} MB]",
@@ -377,4 +473,49 @@ async fn read_capped(
     }
 
     Ok((buf, truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn executor() -> Executor {
+        let mut c: Config = serde_yaml::from_str("gemini_api_key: \"\"").unwrap();
+        for (k, v) in [
+            ("GEMINI_API_KEY", "gem-secret-value"),
+            ("CUSTOM_TOKEN", "custom-secret-value"),
+            ("HOST_PROD_IP", "10.9.8.7"),
+        ] {
+            c.secrets.insert(k.to_string(), v.to_string());
+        }
+        Executor::new(c)
+    }
+
+    #[tokio::test]
+    async fn ai_commands_get_no_secrets_even_from_the_parent_environment() {
+        std::env::set_var("CLIDE_TEST_PARENT_KEY", "parent-secret-value");
+        let out = executor().execute("env").await.unwrap().stdout;
+        assert!(!out.contains("secret-value"), "{out}");
+        assert!(!out.contains("10.9.8.7"));
+        assert!(out.contains("HOME="));
+    }
+
+    #[tokio::test]
+    async fn host_variables_reach_a_command_that_names_them() {
+        let e = executor();
+        let out = e.execute("echo $HOST_PROD_IP $GEMINI_API_KEY").await.unwrap();
+        assert_eq!(out.stdout, "10.9.8.7");
+        assert_eq!(e.resolve_hosts("ping ${HOST_PROD_IP}"), "ping 10.9.8.7");
+        assert_eq!(e.resolve_hosts("${GEMINI_API_KEY}"), "${GEMINI_API_KEY}");
+    }
+
+    #[tokio::test]
+    async fn a_skill_sees_only_the_secrets_it_names() {
+        let e = executor();
+        let env = e.secrets_named_in(["echo \"$CUSTOM_TOKEN\""]);
+        assert_eq!(env.len(), 1);
+        let out = e.execute_with_env("env", &env).await.unwrap().stdout;
+        assert!(out.contains("custom-secret-value"));
+        assert!(!out.contains("gem-secret-value"));
+    }
 }

@@ -24,6 +24,7 @@ use crate::hosts;
 use crate::memory::Memory;
 use crate::output_utils;
 use crate::provider::ProviderCascade;
+use crate::scrubber;
 use crate::search;
 use crate::skills::SkillManager;
 use crate::truncate_utf8;
@@ -147,14 +148,15 @@ substitution at execution time — the values never appear in the conversation."
 const PROMPT_SSH_RULES: &str = "\n\n\
 SSH HOST RULES:\n\
 - When the user asks to do anything on their VPS, server, or remote host: use the \
-registered hosts listed below. Use those details directly — NEVER ask the user for \
+registered hosts listed below. Use their placeholders directly — NEVER ask the user for \
 IP addresses, usernames, or key paths.\n\
 - If only one host is registered, use it automatically without asking.\n\
 - If multiple hosts exist and the request is ambiguous, list the available \
 nicknames and ask the user to pick one.\n\
-- Connect using: ssh -i <key_path> -p <port> <user>@<ip> '<command>'\n\
-- Host details are also available as environment variables: ${HOST_<NICK>_IP}, \
-${HOST_<NICK>_USER}, ${HOST_<NICK>_KEY_PATH}, ${HOST_<NICK>_PORT}.\n\
+- Connect using: ssh -i ${HOST_<NICK>_KEY_PATH} -p ${HOST_<NICK>_PORT} \
+${HOST_<NICK>_USER}@${HOST_<NICK>_IP} '<command>'\n\
+- Write the placeholders exactly as listed: Clide fills them in on this machine, so \
+the real values are never shown to you.\n\
 - When running skills that require SSH params, pass the correct ${HOST_<NICK>_*} \
 variables as skill parameters.";
 
@@ -188,6 +190,44 @@ fn wrap_error_reflection(output: &str, exit_code: i32) -> String {
          do NOT repeat the same command.]",
         exit_code, output
     )
+}
+
+/// Secrets named by the skill are filled in first, so a `{{param}}` written by
+/// the model can never pull one into the command line; parameters may only
+/// refer to SSH host variables.
+fn render_skill_command(
+    template: &str,
+    params: &HashMap<String, String>,
+    env: &HashMap<String, String>,
+    resolve_hosts: impl Fn(&str) -> String,
+) -> (String, String) {
+    let mut cmd = template.to_string();
+    for (key, val) in env {
+        cmd = cmd.replace(&format!("${{{}}}", key), val);
+    }
+    let mut shown = template.to_string();
+    for (key, val) in params {
+        let slot = format!("{{{{{}}}}}", key);
+        cmd = cmd.replace(&slot, &resolve_hosts(val));
+        shown = shown.replace(&slot, val);
+    }
+    (cmd, shown)
+}
+
+/// Nicknames and placeholder names only: host addresses never reach the AI
+/// provider.
+fn host_list(hosts_map: &hosts::HostMap) -> String {
+    let mut names: Vec<&String> = hosts_map.keys().collect();
+    names.sort();
+    let mut out =
+        "\n\nRegistered SSH hosts (use these automatically, never ask user for IP/user):".to_string();
+    for name in names {
+        let p = format!("HOST_{}", name.to_uppercase());
+        out.push_str(&format!(
+            "\n  - {name}: ${{{p}_USER}}@${{{p}_IP}} port=${{{p}_PORT}} key=${{{p}_KEY_PATH}}"
+        ));
+    }
+    out
 }
 
 pub struct Agent {
@@ -291,6 +331,8 @@ impl Agent {
                 .unwrap_or_default(),
             None => String::new(),
         };
+        // Answers saved by older versions may quote secrets.
+        let context = scrubber::scrub_for_model(&context, &self.secrets);
 
         // Start with core layers that are always present
         let mut prompt = String::with_capacity(8192);
@@ -304,19 +346,7 @@ impl Agent {
         let hosts_map = hosts::load().unwrap_or_default();
         if !hosts_map.is_empty() {
             prompt.push_str(PROMPT_SSH_RULES);
-            let mut lines = vec![
-                "\n\nRegistered SSH hosts (use these automatically, never ask user for IP/user):".to_string(),
-            ];
-            let mut names: Vec<&String> = hosts_map.keys().collect();
-            names.sort();
-            for name in names {
-                let h = &hosts_map[name];
-                lines.push(format!(
-                    "  - {}: {}@{} port={} key={}",
-                    name, h.user, h.ip, h.port, h.key_path
-                ));
-            }
-            prompt.push_str(&lines.join("\n"));
+            prompt.push_str(&host_list(&hosts_map));
         }
 
         // Conditional: AIWB rules only when aiwb_manager skill is available
@@ -345,7 +375,8 @@ impl Agent {
             if !examples.is_empty() {
                 prompt.push_str("\n\nExemplary past interactions (use as reference for quality):\n");
                 for (domain, task, response) in &examples {
-                    let resp_preview = crate::truncate_utf8(response, 300);
+                    let response = scrubber::scrub_for_model(response, &self.secrets);
+                    let resp_preview = crate::truncate_utf8(&response, 300);
                     prompt.push_str(&format!(
                         "---\n[{}] User: {}\nClide: {}\n",
                         domain, task, resp_preview
@@ -577,6 +608,8 @@ impl Agent {
                             Err(e) => (format!("Skill error: {}", e), -1),
                         };
 
+                        // Redact before truncating, so no half secret survives.
+                        let output_str = scrubber::scrub_for_model(&output_str, &self.secrets);
                         let processed = output_utils::preprocess_output(&output_str, MAX_OUTPUT_BYTES);
 
                         let output_for_model = if exit_code != 0 {
@@ -585,7 +618,7 @@ impl Agent {
                             processed
                         };
 
-                        conversation.push(Self::tool_response(&tool_call_id, "run_skill", &output_for_model));
+                        conversation.push(self.tool_result(&tool_call_id, "run_skill", &output_for_model));
                     }
 
                     "web_search" => {
@@ -627,12 +660,9 @@ impl Agent {
                             }
                         };
 
-                        let truncated = if output.len() > MAX_OUTPUT_BYTES {
-                            output[..MAX_OUTPUT_BYTES].to_string()
-                        } else {
-                            output
-                        };
-                        conversation.push(Self::tool_response(&tool_call_id, "web_search", &truncated));
+                        let output = scrubber::scrub_for_model(&output, &self.secrets);
+                        let truncated = truncate_utf8(&output, MAX_OUTPUT_BYTES);
+                        conversation.push(self.tool_result(&tool_call_id, "web_search", truncated));
                     }
 
                     _ => {
@@ -649,9 +679,11 @@ impl Agent {
                         });
 
                         let cmd_timeout = Duration::from_secs(self.command_timeout);
+                        // Host nicknames are filled in here, on this machine.
+                        let resolved = self.executor.resolve_hosts(&cmd);
                         let exec_result = match timeout(
                             cmd_timeout,
-                            self.executor.execute_streaming(&cmd, Some(live_tx)),
+                            self.executor.execute_streaming(&resolved, Some(live_tx)),
                         )
                         .await
                         {
@@ -663,14 +695,14 @@ impl Agent {
                                 stream_forwarder.abort();
                                 let err = format!("Command error: {}", e);
                                 Self::send_progress(&progress, format!("  ✗ {}", err)).await;
-                                conversation.push(Self::tool_response(&tool_call_id, "run_command", &err));
+                                conversation.push(self.tool_result(&tool_call_id, "run_command", &err));
                                 continue;
                             }
                             Err(_) => {
                                 stream_forwarder.abort();
                                 let err = format!("Command timed out after {}s", self.command_timeout);
                                 Self::send_progress(&progress, format!("  ✗ {}", err)).await;
-                                conversation.push(Self::tool_response(&tool_call_id, "run_command", &err));
+                                conversation.push(self.tool_result(&tool_call_id, "run_command", &err));
                                 continue;
                             }
                         };
@@ -689,7 +721,8 @@ impl Agent {
                         )
                         .await;
 
-                        let processed = output_utils::preprocess_output(&raw_output, MAX_OUTPUT_BYTES);
+                        let for_model = scrubber::scrub_for_model(&raw_output, &self.secrets);
+                        let processed = output_utils::preprocess_output(&for_model, MAX_OUTPUT_BYTES);
 
                         // Blocked command workaround: provide actionable alternatives
                         let output_for_model = if exit_code != 0 {
@@ -713,7 +746,7 @@ impl Agent {
                             processed
                         };
 
-                        conversation.push(Self::tool_response(&tool_call_id, "run_command", &output_for_model));
+                        conversation.push(self.tool_result(&tool_call_id, "run_command", &output_for_model));
                     }
                 }
 
@@ -798,19 +831,21 @@ impl Agent {
         let mut outputs: Vec<String> = Vec::new();
         let mut overall_exit = 0i32;
 
-        for cmd_template in &skill.commands {
-            let mut cmd = cmd_template.clone();
-            // 1. Substitute skill params: {{param_name}} → value
-            for (key, val) in params {
-                cmd = cmd.replace(&format!("{{{{{}}}}}", key), val);
-            }
-            // 2. Substitute secrets: ${SECRET_NAME} → value (resolved locally,
-            //    never exposed to the AI model).
-            for (key, val) in &self.secrets {
-                cmd = cmd.replace(&format!("${{{}}}", key), val);
-            }
+        // The skill sees the secrets its own commands name, plus any SSH host
+        // variables the model passed as parameters.
+        let mut env = self
+            .executor
+            .secrets_named_in(skill.commands.iter().map(String::as_str));
+        for value in params.values() {
+            env.extend(self.executor.host_env(value));
+        }
 
-            Self::send_progress(progress, format!("  [skill:{}] $ {}", skill_name, cmd)).await;
+        for cmd_template in &skill.commands {
+            // `cmd` is what runs; `shown` keeps ${KEY} literal and is the only
+            // form the chat and the model ever see.
+            let (cmd, shown) = self.render_skill_command(cmd_template, params, &env);
+
+            Self::send_progress(progress, format!("  [skill:{}] $ {}", skill_name, shown)).await;
 
             // Create a streaming channel for live output during skill commands.
             let (live_tx, live_rx) = tokio::sync::mpsc::channel::<String>(64);
@@ -819,7 +854,8 @@ impl Agent {
                 Self::forward_live_output(live_rx, &stream_progress).await;
             });
 
-            let res = match timeout(cmd_timeout, self.executor.execute_streaming(&cmd, Some(live_tx))).await {
+            let run = self.executor.execute_streaming_with_env(&cmd, &env, Some(live_tx));
+            let res = match timeout(cmd_timeout, run).await {
                 Ok(Ok(r)) => {
                     let _ = stream_forwarder.await;
                     if !r.success() {
@@ -833,17 +869,17 @@ impl Agent {
                     };
                     Self::send_progress(progress, format!("    exit:{} {}", r.exit_code, preview))
                         .await;
-                    format!("$ {}\n{}", cmd, out)
+                    format!("$ {}\n{}", shown, out)
                 }
                 Ok(Err(e)) => {
                     stream_forwarder.abort();
                     overall_exit = -1;
-                    format!("$ {}\nError: {}", cmd, e)
+                    format!("$ {}\nError: {}", shown, e)
                 }
                 Err(_) => {
                     stream_forwarder.abort();
                     overall_exit = -1;
-                    format!("$ {}\nTimeout after {}s", cmd, cmd_timeout.as_secs())
+                    format!("$ {}\nTimeout after {}s", shown, cmd_timeout.as_secs())
                 }
             };
             outputs.push(res);
@@ -851,6 +887,16 @@ impl Agent {
 
         let _ = overall_exit; // used for caller if needed
         Ok(outputs.join("\n---\n"))
+    }
+
+    /// Build the two forms of a skill command: `(to_run, to_show)`.
+    fn render_skill_command(
+        &self,
+        template: &str,
+        params: &HashMap<String, String>,
+        env: &HashMap<String, String>,
+    ) -> (String, String) {
+        render_skill_command(template, params, env, |v| self.executor.resolve_hosts(v))
     }
 
     // ── Helpers ────────────────────────────────────────────────────────────────
@@ -880,6 +926,13 @@ impl Agent {
                 .join("\n");
             Self::send_progress(progress, prefixed).await;
         }
+    }
+
+    /// A tool response for the provider, with secrets redacted.  Every tool
+    /// result goes through here.
+    fn tool_result(&self, tool_call_id: &str, name: &str, output: &str) -> Value {
+        let output = scrubber::scrub_for_model(output, &self.secrets);
+        Self::tool_response(tool_call_id, name, &output)
     }
 
     /// Build an OpenAI-format tool response message.
@@ -1004,7 +1057,7 @@ impl Agent {
             "Summarize the following conversation history into a concise paragraph (3-5 sentences). \
              Focus on: what tasks were done, what the user cares about, any ongoing projects or issues.\n\n\
              {}\n\nSummary:",
-            crate::truncate_utf8(&context, 3000)
+            crate::truncate_utf8(&scrubber::scrub_for_model(&context, &self.secrets), 3000)
         );
 
         let messages = vec![
@@ -1030,5 +1083,39 @@ impl Agent {
                 warn!("Summary generation failed (non-critical): {}", e);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_transcript_keeps_placeholders_literal() {
+        let env: HashMap<String, String> =
+            [("API_TOKEN".to_string(), "real-token-value".to_string())].into();
+        let params: HashMap<String, String> =
+            [("who".to_string(), "${API_TOKEN}".to_string())].into();
+        let (cmd, shown) = render_skill_command(
+            "curl -H ${API_TOKEN} {{who}}",
+            &params,
+            &env,
+            |v| v.to_string(),
+        );
+        assert_eq!(shown, "curl -H ${API_TOKEN} ${API_TOKEN}");
+        // The model's parameter is not filled in; only the skill's own text is.
+        assert_eq!(cmd, "curl -H real-token-value ${API_TOKEN}");
+    }
+
+    #[test]
+    fn host_list_carries_no_addresses() {
+        let mut map = hosts::HostMap::new();
+        map.insert(
+            "prod".to_string(),
+            serde_yaml::from_str("{ip: 10.9.8.7, user: deploy, key_path: /k}").unwrap(),
+        );
+        let text = host_list(&map);
+        assert!(text.contains("${HOST_PROD_IP}"));
+        assert!(!text.contains("10.9.8.7") && !text.contains("deploy"));
     }
 }

@@ -412,7 +412,7 @@ MY_VPS_ROOT_PASSWORD: "hunter2"
 MY_DISCORD_WEBHOOK: "https://discord.com/api/webhooks/..."
 ```
 
-Any key defined here is automatically available as `${KEY_NAME}` in skill commands. **The AI never sees the real values** — substitution happens inside the Executor only after the AI has finished generating the command string.
+Any key defined here is automatically available as `${KEY_NAME}` in skill commands. **The AI never sees the real values** — they are filled in locally when the skill runs, and tool output is redacted before it goes back to the model. A skill's shell only gets the secrets its own commands name; commands the AI writes itself get none (only the `HOST_*` variables they mention).
 
 ---
 
