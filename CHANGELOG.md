@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Telegram: the owner is recognised by numeric id (`authorized_telegram_ids`), never by first name. Group chats are refused unless `allow_group_chats: true`.
+- Shell commands no longer inherit every secret: skills and your own commands get only the ones they name.
+- Secrets and SSH host addresses are kept out of prompts, chat output and stored memory.
+- The Gemini key travels in a header; Telegram errors no longer print the bot token.
+
+### Fixed
+- No more crashes when long non-English output is cut.
+- Every tool call the model asks for now runs, not only the first.
+- LLM calls time out; a provider with a bad key or dead model is reported once and tried last.
+- Blocklist: the `chown` and fork-bomb patterns now work.
+- `self_reflection: false` and `extract_facts: false` are honoured.
+- `/stats` lists the providers actually used.
+
 ### Added
 - **Non-interactive `clide secret set KEY VALUE`** — when a value is passed as a positional argument, skip the interactive TTY prompt and store directly to secrets.yaml. Enables headless use from Telegram bot commands and automation scripts.
 - **`picoclaw_cascade` skill** — lightweight free-tier AI cascade proxy for PicoClaw using Groq, OpenRouter, and Cerebras. Single Python script replaces the heavier LiteLLM proxy. Supports setup/status/test/remove actions. Includes automatic LiteLLM cleanup on setup and remove.

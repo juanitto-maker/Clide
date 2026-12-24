@@ -733,15 +733,13 @@ impl TelegramBot {
                          Commands: {}\n\
                          Users: {}\n\
                          Known facts: {}\n\
-                         Model: {}\n\
-                         Fallback: {}\n\
+                         Providers: {}\n\
                          Version: {}",
                         stats.total_messages,
                         stats.total_commands,
                         stats.total_users,
                         stats.total_facts,
-                        self.config.gemini_model,
-                        self.config.fallback_model,
+                        self.config.provider_chain(),
                         crate::VERSION,
                     )
                 }

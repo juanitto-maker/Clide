@@ -7,7 +7,7 @@
 ## Completed (v0.4.x)
 
 - [x] Core bot functionality (Matrix + Telegram)
-- [x] Gemini AI integration with function-calling (2.5 Flash + Pro fallback)
+- [x] Gemini AI integration with function-calling (2.5 Flash)
 - [x] YAML skills system (18+ shipped skills)
 - [x] Credential manager (`clide secret` CLI)
 - [x] SSH host registry (`clide host` CLI)
@@ -19,7 +19,7 @@
 - [x] Vision / image interpretation via Telegram
 - [x] Tiered memory system (cold/warm/hot)
 - [x] Automatic fact extraction from conversations
-- [x] LLM fallback (2.5 Flash → 2.5 Pro after failures)
+- [x] LLM fallback along the provider cascade (the Flash → Pro auto-escalation is gone; `fallback_model` is ignored)
 - [x] `/stats` command for usage statistics
 - [x] Self-update mechanism (`clide update`)
 

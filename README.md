@@ -6,7 +6,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange?logo=rust)](https://www.rust-lang.org)
-[![Version](https://img.shields.io/badge/version-0.3.1-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.14-blue)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Android-green)](docs/INSTALL.md)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](docs/CONTRIBUTING.md)
 [![Discussions](https://img.shields.io/badge/GitHub-Discussions-purple?logo=github)](https://github.com/juanitto-maker/Clide/discussions)
@@ -693,8 +693,8 @@ explain error       → AI explains an error message
 ### Built-in safety features
 
 - **User allowlist** — Telegram senders are checked by numeric id (`authorized_telegram_ids`); Matrix senders by user ID (`authorized_users`). Group chats are refused unless `allow_group_chats: true`
-- **Command blocklist** — dangerous patterns (`rm -rf /`, `mkfs`, `dd if=`) rejected before execution
-- **Confirmation mode** — set `require_confirmation: true` to require a YES reply before any command runs
+- **Command blocklist** — dangerous patterns (`rm -rf /`, `mkfs`, `dd if=`) rejected before execution. A safety net, not a security boundary
+- **Confirmation mode (Matrix only)** — set `require_confirmation: true` to require a YES reply before a task starts. The Telegram bot does not ask
 - **Audit logging** — every command logged with timestamp and origin
 - **No root required** — runs entirely as your user
 - **Access token auth** — your Matrix password is never stored; only the session token is saved
@@ -703,7 +703,7 @@ explain error       → AI explains an error message
 
 1. Set `authorized_users` to your own account only. On Telegram, send `/whoami` to your bot and put the number in `authorized_telegram_ids`
 2. Use a dedicated bot account, not your personal one
-3. Enable `require_confirmation: true` on sensitive machines
+3. On Matrix, enable `require_confirmation: true` on sensitive machines
 4. `chmod 600 ~/.clide/config.yaml ~/.clide/secrets.yaml`
 5. Rotate your Matrix access token periodically
 6. Review [docs/SECURITY.md](docs/SECURITY.md) before deploying on a VPS

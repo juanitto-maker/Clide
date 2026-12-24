@@ -349,6 +349,20 @@ Tokens or IDs containing special characters (like ':') must be quoted.",
         Ok(cfg)
     }
 
+    /// The models actually tried, in order (shown by /stats).
+    pub fn provider_chain(&self) -> String {
+        let chain: Vec<String> = self
+            .resolve_providers()
+            .iter()
+            .map(|p| format!("{} ({})", p.name, p.model))
+            .collect();
+        if chain.is_empty() {
+            "none configured".to_string()
+        } else {
+            chain.join(" → ")
+        }
+    }
+
     /// Either name switches the feature off.
     fn apply_documented_keys(&mut self) {
         self.enable_reflection &= self.self_reflection.unwrap_or(true);

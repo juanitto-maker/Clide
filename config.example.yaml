@@ -63,7 +63,8 @@ xai_api_key: ""
 
 # --- Bot behaviour ---
 
-# If true, bot asks "YES to proceed?" before replying
+# If true, bot asks "YES to proceed?" before replying.
+# Matrix only: the Telegram bot does not ask.
 require_confirmation: false
 
 # How long (seconds) to wait for YES/NO reply
@@ -97,7 +98,8 @@ allow_group_chats: false
 # Increase this if you use slow tools (e.g. AIWB) via run_command.
 command_timeout: 120
 
-# Shell command patterns to block (executor safety)
+# Shell command patterns to block. A safety net, not a security boundary:
+# the same effect can be reached in other ways.
 blocked_commands:
   - "rm -rf /"
   - "mkfs"
@@ -111,6 +113,8 @@ blocked_commands:
 # context_file: "~/.clide/context.md"
 
 # --- LLM Fallback Chain ---
+# Not implemented, both settings are ignored: the provider list below is the
+# fallback chain.
 # Fallback model to auto-escalate to when the primary model fails.
 # Useful for complex reasoning tasks that Flash struggles with.
 # Example: "gemini-2.5-pro"
@@ -120,8 +124,11 @@ blocked_commands:
 auto_escalate: true
 
 # ── Provider Cascade ─────────────────────────────────────────────────
-# Clide tries providers in order. On 429 (rate limit) or 5xx (server error),
-# it automatically falls to the next provider. All are free tier.
+# Clide tries providers in order and moves to the next one when a call fails.
+# What your commands print is sent to whichever provider answers, and free
+# tiers may log it: keep the provider you trust most first.
+# Free-tier model ids change often; a dead one is reported once in the chat.
+# The rpm / rpd values are not enforced yet.
 #
 # To use: store API keys in ~/.clide/secrets.yaml:
 #   GROQ_API_KEY: "gsk_..."           # https://console.groq.com
@@ -131,6 +138,14 @@ auto_escalate: true
 # Providers with empty/missing keys are automatically skipped.
 # If no providers are configured, falls back to gemini_api_key above.
 providers:
+  - name: "Gemini"
+    api_type: "gemini"
+    api_base: "https://generativelanguage.googleapis.com/v1beta"
+    api_key_env: "GEMINI_API_KEY"
+    model: "gemini-2.5-flash"
+    rpm: 10
+    rpd: 250
+
   - name: "Groq"
     api_type: "openai"
     api_base: "https://api.groq.com/openai/v1"
@@ -155,16 +170,8 @@ providers:
     rpm: 20
     rpd: 200
 
-  - name: "Gemini"
-    api_type: "gemini"
-    api_base: "https://generativelanguage.googleapis.com/v1beta"
-    api_key_env: "GEMINI_API_KEY"
-    model: "gemini-2.5-flash"
-    rpm: 10
-    rpd: 250
-
 # --- Enhanced Memory ---
-# Number of conversations between automatic summarizations (default: 5).
+# Number of conversations between automatic summarizations (fixed at 5 for now).
 # Lower = more frequent summaries = better long-term memory, but uses more API calls.
 summarize_interval: 5
 
