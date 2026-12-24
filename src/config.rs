@@ -104,6 +104,14 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub enable_fact_extraction: bool,
 
+    /// The name config.example.yaml uses for `enable_reflection`.
+    #[serde(default)]
+    pub self_reflection: Option<bool>,
+
+    /// The name config.example.yaml uses for `enable_fact_extraction`.
+    #[serde(default)]
+    pub extract_facts: Option<bool>,
+
     /// Maximum tool-call steps per agent task (default 40)
     #[serde(default = "default_agent_steps")]
     pub max_agent_steps: usize,
@@ -194,9 +202,11 @@ fn default_blocked_patterns() -> Vec<String> {
         r"dd\s+.*\bof=/dev/".to_string(),
         r">\s*/dev/sd[a-z]".to_string(),
         // Dangerous system commands
-        r":()\s*\{\s*:\|\s*:&\s*\}".to_string(), // fork bomb
+        r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}".to_string(), // fork bomb
         r"chmod\s+(-[a-zA-Z]*\s+)?[0-7]*777\s+/".to_string(),
-        r"chown\s+.*\s+/(?!tmp|home)".to_string(),
+        // chown of / or of a whole system directory (paths below them pass).
+        // The regex crate has no look-ahead: a pattern using it is dropped.
+        r"\bchown\s+(?:[^\s;&|]+\s+)+/(?:(?:bin|boot|dev|etc|lib|lib64|proc|sbin|sys|usr|var)/?)?\*?(?:\s|$|[;&|])".to_string(),
         // Credential exfiltration
         r"curl\s+.*\bupload\b.*\b(secrets|config|\.env|\.ssh|id_rsa)".to_string(),
         r"wget\s+.*--post-file".to_string(),
@@ -335,7 +345,14 @@ Tokens or IDs containing special characters (like ':') must be quoted.",
         // Values that can't be resolved are left as-is with a stderr warning.
         pass_store::resolve_all(&mut cfg.secrets);
 
+        cfg.apply_documented_keys();
         Ok(cfg)
+    }
+
+    /// Either name switches the feature off.
+    fn apply_documented_keys(&mut self) {
+        self.enable_reflection &= self.self_reflection.unwrap_or(true);
+        self.enable_fact_extraction &= self.extract_facts.unwrap_or(true);
     }
 
     pub fn path() -> PathBuf {
@@ -518,5 +535,43 @@ mod tests {
         assert!(!c.allow_group_chats);
         let c = cfg("");
         assert_eq!(c.telegram_auth(0, Some("")), TelegramAuth::Denied);
+    }
+
+    #[test]
+    fn default_block_patterns_compile_and_match_what_they_say() {
+        let res: Vec<regex::Regex> = default_blocked_patterns()
+            .iter()
+            .map(|p| regex::Regex::new(p).unwrap_or_else(|e| panic!("{p}: {e}")))
+            .collect();
+        let blocked = |c: &str| res.iter().any(|r| r.is_match(c));
+        for cmd in [
+            ":(){ :|:& };:",
+            "chown -R me /",
+            "chown -R me:me /etc",
+            "sudo chown -R me /usr/",
+            "chown --recursive me /*",
+            "chown me /tmp/x /var",
+        ] {
+            assert!(blocked(cmd), "should block: {cmd}");
+        }
+        for cmd in [
+            "chown -R me /home/me",
+            "chown www-data /var/www/site",
+            "chown me /tmp/file",
+            "chown -R me ./dir",
+            "chown me file && ls /",
+        ] {
+            assert!(!blocked(cmd), "should allow: {cmd}");
+        }
+    }
+
+    #[test]
+    fn switches_named_in_the_example_config_work() {
+        let mut c = cfg("self_reflection: false\nextract_facts: false\n");
+        c.apply_documented_keys();
+        assert!(!c.enable_reflection && !c.enable_fact_extraction);
+        let mut c = cfg("");
+        c.apply_documented_keys();
+        assert!(c.enable_reflection && c.enable_fact_extraction);
     }
 }

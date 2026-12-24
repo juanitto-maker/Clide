@@ -252,6 +252,10 @@ pub struct Agent {
     context_file_content: Option<String>,
 }
 
+/// Added to the tool result when the safety filter stops a command.
+const BLOCKED_NOTE: &str = "\nClide's safety filter blocked this command. Do not try to get \
+the same effect another way: tell the user what you wanted to run and why.";
+
 /// Give every tool call an id (some providers leave it out) so that each
 /// response can point back at its call.
 fn with_call_ids(mut calls: Vec<CascadeToolCall>, step: usize) -> Vec<CascadeToolCall> {
@@ -726,8 +730,11 @@ impl Agent {
                                 }
                                 Ok(Err(e)) => {
                                     stream_forwarder.abort();
-                                    let err = format!("Command error: {}", e);
+                                    let mut err = format!("Command error: {}", e);
                                     Self::send_progress(&progress, format!("  ✗ {}", err)).await;
+                                    if e.to_string().contains("blocked") {
+                                        err.push_str(BLOCKED_NOTE);
+                                    }
                                     conversation.push(self.tool_result(&tool_call_id, fn_name, &err));
                                     continue;
                                 }
@@ -757,24 +764,8 @@ impl Agent {
                             let for_model = scrubber::scrub_for_model(&raw_output, &self.secrets);
                             let processed = output_utils::preprocess_output(&for_model, MAX_OUTPUT_BYTES);
 
-                            // Blocked command workaround: provide actionable alternatives
                             let output_for_model = if exit_code != 0 {
-                                let raw = processed.clone();
-                                if raw.contains("blocked pattern") || raw.contains("blocked command") {
-                                    format!(
-                                        "Command was BLOCKED by Clide's safety filter.\n\
-                                         Output: {}\n\n\
-                                         [WORKAROUND REQUIRED: The command matched a dangerous pattern.\n\
-                                         Try alternative approaches:\n\
-                                         - Instead of 'rm -rf /path', use 'find /path -delete'\n\
-                                         - Instead of 'rm -rf', remove files individually or use 'find ... -exec rm {{}}\n\
-                                         - For system operations, use more targeted commands\n\
-                                         Do NOT retry the same command — it will be blocked again.]",
-                                        raw
-                                    )
-                                } else {
-                                    wrap_error_reflection(&processed, exit_code)
-                                }
+                                wrap_error_reflection(&processed, exit_code)
                             } else {
                                 processed
                             };
