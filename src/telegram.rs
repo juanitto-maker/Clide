@@ -37,7 +37,14 @@ pub struct AttachedFile {
 pub struct TelegramMessage {
     pub chat_id: i64,
     pub thread_id: Option<i64>,
+    /// Display name (username, else first name).  Never use it to authorize.
     pub sender: String,
+    /// Numeric Telegram user id of the sender (0 when Telegram sends none).
+    pub sender_id: i64,
+    /// The sender's real @username, if the account has one.
+    pub sender_username: Option<String>,
+    /// True for a one-to-one chat with the bot.
+    pub is_private: bool,
     /// Text body of the message, or caption for media messages.
     pub text: String,
     /// Optional file attached to the message (document, photo, audio, video, voice).
@@ -51,6 +58,9 @@ pub struct TelegramCallbackQuery {
     pub chat_id: i64,
     pub thread_id: Option<i64>,
     pub sender: String,
+    pub sender_id: i64,
+    pub sender_username: Option<String>,
+    pub is_private: bool,
     pub data: String,
 }
 
@@ -139,12 +149,30 @@ struct VideoNote {
 #[derive(Deserialize)]
 struct Chat {
     id: i64,
+    /// "private", "group", "supergroup" or "channel".
+    #[serde(rename = "type", default)]
+    kind: String,
 }
 
 #[derive(Deserialize)]
 struct User {
+    id: i64,
     username: Option<String>,
     first_name: String,
+}
+
+/// Split a Telegram `from` object into (display name, numeric id, real username).
+/// The display name may fall back to the first name, which anyone can set to
+/// anything, so authorization must only look at the id and the real username.
+fn identify(from: Option<User>) -> (String, i64, Option<String>) {
+    match from {
+        Some(u) => (
+            u.username.clone().unwrap_or(u.first_name),
+            u.id,
+            u.username,
+        ),
+        None => ("unknown".to_string(), 0, None),
+    }
 }
 
 /// Response from getFile — gives us the CDN path to download a file.
@@ -291,20 +319,20 @@ impl TelegramClient {
             self.offset.store(update.update_id + 1, Ordering::SeqCst);
 
             if let Some(cb) = update.callback_query {
-                let sender = cb
-                    .from
-                    .map(|u| u.username.unwrap_or(u.first_name))
-                    .unwrap_or_else(|| "unknown".to_string());
-                let (chat_id, thread_id) = cb
+                let (sender, sender_id, sender_username) = identify(cb.from);
+                let (chat_id, thread_id, is_private) = cb
                     .message
-                    .map(|m| (m.chat.id, m.message_thread_id))
-                    .unwrap_or((0, None));
+                    .map(|m| (m.chat.id, m.message_thread_id, m.chat.kind == "private"))
+                    .unwrap_or((0, None, false));
                 if let Some(data) = cb.data {
                     updates.push(TelegramUpdate::Callback(TelegramCallbackQuery {
                         id: cb.id,
                         chat_id,
                         thread_id,
                         sender,
+                        sender_id,
+                        sender_username,
+                        is_private,
                         data,
                     }));
                 }
@@ -312,10 +340,8 @@ impl TelegramClient {
                 // Use text for plain messages, caption for media messages.
                 let text = msg.text.or(msg.caption).unwrap_or_default();
 
-                let sender = msg
-                    .from
-                    .map(|u| u.username.unwrap_or(u.first_name))
-                    .unwrap_or_else(|| "unknown".to_string());
+                let (sender, sender_id, sender_username) = identify(msg.from);
+                let is_private = msg.chat.kind == "private";
 
                 // Detect an attached file and try to download it.
                 let file = self.extract_file(&msg.document, &msg.photo, &msg.audio, &msg.video, &msg.voice, &msg.video_note).await;
@@ -326,6 +352,9 @@ impl TelegramClient {
                         chat_id: msg.chat.id,
                         thread_id: msg.message_thread_id,
                         sender,
+                        sender_id,
+                        sender_username,
+                        is_private,
                         text,
                         file,
                     }));

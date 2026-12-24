@@ -73,6 +73,16 @@ pub struct Config {
     #[serde(default)]
     pub authorized_users: Vec<String>,
 
+    /// Numeric Telegram user ids allowed to command the bot (send /whoami to
+    /// the bot to get yours).  When this list is set it is the only Telegram
+    /// check; usernames in `authorized_users` are then ignored for Telegram.
+    #[serde(default, deserialize_with = "deserialize_ids")]
+    pub authorized_telegram_ids: Vec<i64>,
+
+    /// Accept Telegram commands from group chats too (default: private only).
+    #[serde(default)]
+    pub allow_group_chats: bool,
+
     // Commands blocked from execution in executor.rs (simple substring match)
     #[serde(default = "default_blocked_commands")]
     pub blocked_commands: Vec<String>,
@@ -196,6 +206,35 @@ fn default_blocked_patterns() -> Vec<String> {
         r"reboot\b".to_string(),
         r"init\s+0".to_string(),
     ]
+}
+
+/// Accept `[123, "456"]` — people often quote numbers in YAML.
+fn deserialize_ids<'de, D>(d: D) -> Result<Vec<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<Vec<serde_yaml::Value>> = Option::deserialize(d)?;
+    raw.unwrap_or_default()
+        .into_iter()
+        .map(|v| match &v {
+            serde_yaml::Value::Number(n) => n.as_i64(),
+            serde_yaml::Value::String(s) => s.trim().parse().ok(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            serde::de::Error::custom("authorized_telegram_ids must be a list of numbers")
+        }))
+        .collect()
+}
+
+/// How a Telegram sender was recognised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelegramAuth {
+    /// Numeric id is in `authorized_telegram_ids`.
+    ById,
+    /// No ids configured and the real @username is in `authorized_users`.
+    ByUsername,
+    Denied,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -391,12 +430,30 @@ Tokens or IDs containing special characters (like ':') must be quoted.",
         }
     }
 
-    /// Check if a Telegram username is in the authorized_users list.
-    /// Comparison is case-insensitive because Telegram usernames are case-insensitive
-    /// (the API may return them in a different case than the user configured).
+    /// Check if a user (Matrix user ID or Telegram @username) is in the
+    /// authorized_users list.  Comparison is case-insensitive because Telegram
+    /// usernames are case-insensitive (the API may return them in a different
+    /// case than the user configured).
     pub fn is_authorized(&self, user: &str) -> bool {
         let lower = user.to_lowercase();
         self.authorized_users.iter().any(|u| u.to_lowercase() == lower)
+    }
+
+    /// Authorize a Telegram sender by numeric id, or — only while no ids are
+    /// configured — by real username.  A first name is never accepted: anyone
+    /// can set it to anything.
+    pub fn telegram_auth(&self, sender_id: i64, username: Option<&str>) -> TelegramAuth {
+        if !self.authorized_telegram_ids.is_empty() {
+            return if self.authorized_telegram_ids.contains(&sender_id) {
+                TelegramAuth::ById
+            } else {
+                TelegramAuth::Denied
+            };
+        }
+        match username {
+            Some(name) if !name.is_empty() && self.is_authorized(name) => TelegramAuth::ByUsername,
+            _ => TelegramAuth::Denied,
+        }
     }
 }
 
@@ -427,5 +484,39 @@ fn override_from_env(key: &str, field: &mut String, secrets: &mut HashMap<String
 fn sync_to_secrets(value: &str, key: &str, secrets: &mut HashMap<String, String>) {
     if !value.is_empty() {
         secrets.entry(key.to_string()).or_insert_with(|| value.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(yaml: &str) -> Config {
+        serde_yaml::from_str(&format!("gemini_api_key: \"\"\n{}", yaml)).unwrap()
+    }
+
+    #[test]
+    fn first_name_equal_to_authorized_username_is_rejected() {
+        // The sender has no username; their first name is "alice".
+        let c = cfg("authorized_users: [alice]");
+        assert_eq!(c.telegram_auth(999, None), TelegramAuth::Denied);
+    }
+
+    #[test]
+    fn real_username_is_accepted_only_while_no_ids_are_set() {
+        let c = cfg("authorized_users: [alice]");
+        assert_eq!(c.telegram_auth(999, Some("Alice")), TelegramAuth::ByUsername);
+        let c = cfg("authorized_users: [alice]\nauthorized_telegram_ids: [42]");
+        assert_eq!(c.telegram_auth(999, Some("alice")), TelegramAuth::Denied);
+        assert_eq!(c.telegram_auth(42, None), TelegramAuth::ById);
+    }
+
+    #[test]
+    fn quoted_ids_are_accepted_and_nothing_is_open_by_default() {
+        let c = cfg("authorized_telegram_ids: [\"42\", 7]");
+        assert_eq!(c.authorized_telegram_ids, vec![42, 7]);
+        assert!(!c.allow_group_chats);
+        let c = cfg("");
+        assert_eq!(c.telegram_auth(0, Some("")), TelegramAuth::Denied);
     }
 }

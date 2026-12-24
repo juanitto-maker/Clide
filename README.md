@@ -692,7 +692,7 @@ explain error       → AI explains an error message
 
 ### Built-in safety features
 
-- **User allowlist** — only Matrix IDs / Telegram usernames in `authorized_users` can issue commands
+- **User allowlist** — Telegram senders are checked by numeric id (`authorized_telegram_ids`); Matrix senders by user ID (`authorized_users`). Group chats are refused unless `allow_group_chats: true`
 - **Command blocklist** — dangerous patterns (`rm -rf /`, `mkfs`, `dd if=`) rejected before execution
 - **Confirmation mode** — set `require_confirmation: true` to require a YES reply before any command runs
 - **Audit logging** — every command logged with timestamp and origin
@@ -701,7 +701,7 @@ explain error       → AI explains an error message
 
 ### Best practices
 
-1. Set `authorized_users` to your own account only
+1. Set `authorized_users` to your own account only. On Telegram, send `/whoami` to your bot and put the number in `authorized_telegram_ids`
 2. Use a dedicated bot account, not your personal one
 3. Enable `require_confirmation: true` on sensitive machines
 4. `chmod 600 ~/.clide/config.yaml ~/.clide/secrets.yaml`

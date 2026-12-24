@@ -80,6 +80,18 @@ confirmation_timeout: 60
 authorized_users:
   - "@youraccount:matrix.org"   # ← replace with your real user ID
 
+# Telegram: authorize by NUMERIC id. Send /whoami to your bot to get yours.
+# When this list is set, only these ids can command the bot on Telegram
+# (usernames above are then used for Matrix only). While it is empty, a matching
+# @username in authorized_users still works, with a warning. A first name is
+# never accepted.
+# authorized_telegram_ids:
+#   - 123456789
+
+# Telegram: the bot only takes orders in private chats. Set true to also accept
+# them from group chats / forum topics (still only from the ids above).
+allow_group_chats: false
+
 # Per-command timeout in seconds for run_command calls (default 120).
 # Skills have their own timeout field and are not affected by this.
 # Increase this if you use slow tools (e.g. AIWB) via run_command.

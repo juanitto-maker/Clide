@@ -4,16 +4,16 @@
 
 use anyhow::Result;
 use log::{error, info, warn};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::fs;
 use tokio::sync::{mpsc, Mutex};
 
 use crate::agent::Agent;
-use crate::config::Config;
+use crate::config::{Config, TelegramAuth};
 use crate::scrubber;
-use crate::telegram::{TelegramClient, TelegramUpdate};
+use crate::telegram::{TelegramClient, TelegramMessage, TelegramUpdate};
 
 /// Telegram messages are capped at 4096 chars; leave some headroom.
 const TG_MAX_CHARS: usize = 3900;
@@ -51,6 +51,44 @@ fn export_dir() -> String { home_path("clide_exports") }
 
 /// File where the Telegram update offset is persisted across restarts.
 fn offset_file() -> String { home_path(".clide/tg_offset") }
+
+/// File holding the owner's chat id, so scheduled-task notifications survive
+/// a restart.
+fn chat_id_file() -> String { home_path(".clide/tg_chat_id") }
+
+/// True when this sender, in this kind of chat, may give the bot orders.
+fn may_command(config: &Config, sender_id: i64, username: Option<&str>, is_private: bool) -> bool {
+    config.telegram_auth(sender_id, username) != TelegramAuth::Denied
+        && (is_private || config.allow_group_chats)
+}
+
+/// The chat scheduled notifications go to after a restart: the saved one if it
+/// is still allowed, else the first configured owner id (in a private chat the
+/// chat id equals the user id), else 0 = unknown.
+fn initial_chat_id(config: &Config, saved: Option<i64>) -> i64 {
+    let ids = &config.authorized_telegram_ids;
+    let still_allowed = |id: &i64| {
+        if ids.is_empty() {
+            !config.authorized_users.is_empty()
+        } else if *id > 0 {
+            ids.contains(id)
+        } else {
+            config.allow_group_chats
+        }
+    };
+    saved
+        .filter(still_allowed)
+        .or_else(|| ids.first().copied())
+        .unwrap_or(0)
+}
+
+/// True for `/name` or `/name@botname`.
+fn is_command(text: &str, name: &str) -> bool {
+    text.split_whitespace()
+        .next()
+        .and_then(|w| w.split('@').next())
+        .is_some_and(|w| w.eq_ignore_ascii_case(name))
+}
 
 pub struct TelegramBot {
     config: Config,
@@ -101,16 +139,22 @@ impl TelegramBot {
         }
 
         // ── Step 2: Show config summary ──────────────────────────────────────
-        if self.config.authorized_users.is_empty() {
-            println!("  ⚠️  authorized_users is EMPTY — nobody can send commands.");
-            println!("     Add your Telegram username to ~/.clide/config.yaml:");
-            println!("     authorized_users:");
-            println!("       - \"your_username\"");
+        if !self.config.authorized_telegram_ids.is_empty() {
+            println!(
+                "  Authorized Telegram ids: {:?}",
+                self.config.authorized_telegram_ids
+            );
+        } else if self.config.authorized_users.is_empty() {
+            println!("  ⚠️  No authorized users — nobody can send commands.");
+            println!("     Send /whoami to the bot, then add your id to ~/.clide/config.yaml:");
+            println!("     authorized_telegram_ids:");
+            println!("       - 123456789");
         } else {
             println!(
-                "  Authorized users: {}",
+                "  ⚠️  Authorized by username only: {}",
                 self.config.authorized_users.join(", ")
             );
+            println!("     Send /whoami to the bot and add your id as authorized_telegram_ids.");
         }
         let providers = self.config.resolve_providers();
         if providers.is_empty() {
@@ -168,11 +212,17 @@ impl TelegramBot {
         }
 
         // ── Step 6: Start the scheduler background task ─────────────────
-        // The scheduler needs a chat_id to send notifications, but we don't
-        // know it until the first user message arrives.  We use a shared
-        // AtomicI64 that starts at 0 (= "unknown") and gets set on the first
-        // incoming message from an authorized user.
-        let scheduler_chat_id = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        // The scheduler needs a chat_id to send notifications.  It is only
+        // ever set from an authorized message (or the configured owner id), and
+        // it is saved so it survives a restart.
+        let mut saved_chat_id = std::fs::read_to_string(chat_id_file())
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok());
+        let scheduler_chat_id = Arc::new(std::sync::atomic::AtomicI64::new(
+            initial_chat_id(&self.config, saved_chat_id),
+        ));
+        // Ids already told that username-only access should be replaced.
+        let mut warned_ids: HashSet<i64> = HashSet::new();
         let _scheduler_handle = if !self.config.scheduled_tasks.is_empty() {
             let notify = crate::scheduler::NotifyChannel::Telegram {
                 client: self.telegram.clone(),
@@ -228,9 +278,24 @@ impl TelegramBot {
                                 self.handle_callback_query(cb).await;
                             }
                             TelegramUpdate::Message(msg) => {
-                        // Update the scheduler's chat_id so it can send
-                        // notifications to this chat once we know a real one.
+                        // /whoami is the one command anyone may use: it only
+                        // tells the sender their own numeric id.
+                        if is_command(&msg.text, "/whoami") {
+                            let reply = format!("Your Telegram id: {}", msg.sender_id);
+                            let _ = self.telegram.send_message(msg.chat_id, msg.thread_id, &reply).await;
+                            continue;
+                        }
+
+                        // Everything below needs an authorized sender.
+                        if !self.admit(&msg, &mut warned_ids).await {
+                            continue;
+                        }
+
                         scheduler_chat_id.store(msg.chat_id, Ordering::Relaxed);
+                        if saved_chat_id != Some(msg.chat_id) {
+                            saved_chat_id = Some(msg.chat_id);
+                            let _ = std::fs::write(chat_id_file(), msg.chat_id.to_string());
+                        }
 
                         // ── Built-in commands ────────────────────────────────
 
@@ -264,17 +329,15 @@ impl TelegramBot {
 
                         // /debug — show live config and bot status
                         if msg.text.trim().eq_ignore_ascii_case("/debug") {
-                            let auth_status = if self.config.authorized_users.is_empty() {
-                                "⚠️ authorized_users is EMPTY — add your username to config.yaml".to_string()
-                            } else if self.config.is_authorized(&msg.sender) {
-                                format!("✅ @{} is authorized", msg.sender)
-                            } else {
-                                format!(
-                                    "🚫 @{} is NOT in authorized_users.\n\
-                                     Add it to ~/.clide/config.yaml:\n\
-                                     authorized_users:\n  - \"{}\"",
-                                    msg.sender, msg.sender
-                                )
+                            let auth_status = match self
+                                .config
+                                .telegram_auth(msg.sender_id, msg.sender_username.as_deref())
+                            {
+                                TelegramAuth::ById => "✅ authorized by numeric id",
+                                TelegramAuth::ByUsername => {
+                                    "✅ authorized by username only — add your id to authorized_telegram_ids"
+                                }
+                                TelegramAuth::Denied => "🚫 not authorized",
                             };
                             let exp_dir = export_dir();
                             let exp_dir_exists = std::path::Path::new(&exp_dir).exists();
@@ -293,13 +356,14 @@ impl TelegramBot {
                                  Platform: {}\n\
                                  Providers: {}\n\
                                  Auth: {}\n\
-                                 Sender username: @{}\n\
+                                 Sender: @{} (id {})\n\
                                  Export dir: {} ({})",
                                 crate::VERSION,
                                 self.config.platform,
                                 provider_info,
                                 auth_status,
                                 msg.sender,
+                                msg.sender_id,
                                 exp_dir,
                                 if exp_dir_exists { "exists" } else { "not created yet" },
                             );
@@ -339,6 +403,52 @@ impl TelegramBot {
         }
     }
 
+    /// Decide whether a message may be acted on, and refuse neutrally if not:
+    /// a stranger learns nothing about the configuration.
+    async fn admit(&self, msg: &TelegramMessage, warned: &mut HashSet<i64>) -> bool {
+        let auth = self
+            .config
+            .telegram_auth(msg.sender_id, msg.sender_username.as_deref());
+        if auth == TelegramAuth::Denied {
+            warn!(
+                "Rejected Telegram sender id={} username={:?}",
+                msg.sender_id, msg.sender_username
+            );
+            // Stay silent in groups so the bot does not answer every member.
+            if msg.is_private {
+                let reply = format!("Not authorized. Your id: {}", msg.sender_id);
+                let _ = self.telegram.send_message(msg.chat_id, msg.thread_id, &reply).await;
+            }
+            return false;
+        }
+        if !msg.is_private && !self.config.allow_group_chats {
+            warn!("Ignored a group message from authorized id={}", msg.sender_id);
+            let _ = self
+                .telegram
+                .send_message(
+                    msg.chat_id,
+                    msg.thread_id,
+                    "Group chats are off. Message me directly, or set \
+                     allow_group_chats: true in config.yaml.",
+                )
+                .await;
+            return false;
+        }
+        if auth == TelegramAuth::ByUsername && warned.insert(msg.sender_id) {
+            warn!(
+                "Telegram id={} accepted by username only; migrate to authorized_telegram_ids",
+                msg.sender_id
+            );
+            let reply = format!(
+                "⚠️ You are authorized by username only. To lock the bot to your account, \
+                 add this to ~/.clide/config.yaml:\n\nauthorized_telegram_ids:\n  - {}",
+                msg.sender_id
+            );
+            let _ = self.telegram.send_message(msg.chat_id, msg.thread_id, &reply).await;
+        }
+        true
+    }
+
     async fn handle_message(
         &mut self,
         chat_id: i64,
@@ -349,48 +459,7 @@ impl TelegramBot {
     ) -> Result<()> {
         info!("Telegram message from @{}: {}", sender, text);
 
-        // Authorization — fail-closed: if the allowlist is empty, nobody is
-        // allowed in.  An open bot controlling a real shell is unsafe by design.
-        // Add your Telegram username(s) to authorized_users in config.yaml.
-        if self.config.authorized_users.is_empty() {
-            warn!(
-                "Telegram message from @{} rejected: authorized_users is empty. \
-                 Add your username to authorized_users in ~/.clide/config.yaml.",
-                sender
-            );
-            let _ = self
-                .telegram
-                .send_message(
-                    chat_id,
-                    thread_id,
-                    &format!(
-                        "⚠️ Bot not configured yet.\n\
-                         Add the following line to ~/.clide/config.yaml:\n\n\
-                         authorized_users:\n  - \"{}\"\n\n\
-                         Then restart the bot.",
-                        sender
-                    ),
-                )
-                .await;
-            return Ok(());
-        }
-        if !self.config.is_authorized(&sender) {
-            warn!("Unauthorized Telegram sender: @{}", sender);
-            let _ = self
-                .telegram
-                .send_message(
-                    chat_id,
-                    thread_id,
-                    &format!(
-                        "🚫 Access denied.\n\
-                         Your Telegram username \"{}\" is not in authorized_users.\n\
-                         Add it to ~/.clide/config.yaml and restart the bot.",
-                        sender
-                    ),
-                )
-                .await;
-            return Ok(());
-        }
+        // The caller has already authorized the sender (see `admit`).
 
         // ── Prepare the export directory ──────────────────────────────────────
         // Clear previous task's exports so we don't re-send stale files.
@@ -420,7 +489,7 @@ impl TelegramBot {
 
                 // Keep within Telegram's limit; scrub before displaying.
                 let display_raw = if log.len() > TG_MAX_CHARS {
-                    format!("[…]\n{}", &log[log.len() - (TG_MAX_CHARS - 6)..])
+                    format!("[…]\n{}", crate::tail_utf8(&log, TG_MAX_CHARS - 6))
                 } else {
                     log.clone()
                 };
@@ -439,6 +508,7 @@ impl TelegramBot {
         let cancel = self.agent.cancel_token();
         let tg_watcher = self.telegram.clone();
         let cancel_watcher = cancel.clone();
+        let watcher_config = self.config.clone();
         let stop_task: tokio::task::JoinHandle<()> = tokio::spawn(async move {
             loop {
                 match tg_watcher.get_updates_short().await {
@@ -446,7 +516,14 @@ impl TelegramBot {
                         for upd in updates {
                             match upd {
                                 crate::telegram::TelegramUpdate::Message(update) => {
-                            if update.text.trim().eq_ignore_ascii_case("/stop") {
+                            if update.text.trim().eq_ignore_ascii_case("/stop")
+                                && may_command(
+                                    &watcher_config,
+                                    update.sender_id,
+                                    update.sender_username.as_deref(),
+                                    update.is_private,
+                                )
+                            {
                                 info!("Stop-watcher received /stop — cancelling agent.");
                                 cancel_watcher.store(true, Ordering::SeqCst);
                                 let _ = tg_watcher
@@ -513,7 +590,7 @@ impl TelegramBot {
             let log_body = scrubbed_log.trim();
             let max_spoiler = TG_MAX_CHARS - 200; // headroom for markup
             let trimmed_log = if log_body.len() > max_spoiler {
-                format!("{}…", &log_body[..max_spoiler])
+                format!("{}…", crate::truncate_utf8(log_body, max_spoiler))
             } else {
                 log_body.to_string()
             };
@@ -587,6 +664,16 @@ impl TelegramBot {
 
         // Always answer the callback to dismiss the spinner
         let _ = self.telegram.answer_callback_query(&cb.id).await;
+
+        if !may_command(
+            &self.config,
+            cb.sender_id,
+            cb.sender_username.as_deref(),
+            cb.is_private,
+        ) {
+            warn!("Rejected callback from Telegram id={}", cb.sender_id);
+            return;
+        }
 
         // Look up the cached full output
         let cached = {
@@ -920,7 +1007,7 @@ fn smart_truncate(text: &str, max_len: usize) -> String {
     if text.len() <= max_len {
         return text.to_string();
     }
-    let slice = &text[..max_len];
+    let slice = crate::truncate_utf8(text, max_len);
     // Try to break at the last sentence-ending punctuation
     let break_at = slice
         .rfind(". ")
@@ -972,4 +1059,40 @@ fn chunk_text(text: &str, max_len: usize) -> Vec<String> {
         remaining = &remaining[boundary..];
     }
     chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(yaml: &str) -> Config {
+        serde_yaml::from_str(&format!("gemini_api_key: \"\"\n{}", yaml)).unwrap()
+    }
+
+    #[test]
+    fn groups_are_refused_unless_enabled() {
+        let c = cfg("authorized_telegram_ids: [42]");
+        assert!(may_command(&c, 42, None, true));
+        assert!(!may_command(&c, 42, None, false));
+        let c = cfg("authorized_telegram_ids: [42]\nallow_group_chats: true");
+        assert!(may_command(&c, 42, None, false));
+        assert!(!may_command(&c, 43, None, false));
+    }
+
+    #[test]
+    fn saved_chat_of_a_removed_owner_is_dropped() {
+        let c = cfg("authorized_telegram_ids: [42]");
+        assert_eq!(initial_chat_id(&c, Some(7)), 42);
+        assert_eq!(initial_chat_id(&c, None), 42);
+        let c = cfg("authorized_users: [alice]");
+        assert_eq!(initial_chat_id(&c, Some(7)), 7);
+        assert_eq!(initial_chat_id(&c, None), 0);
+    }
+
+    #[test]
+    fn smart_truncate_survives_multibyte_text() {
+        // 'ñ' is two bytes, so byte 800 falls inside a character.
+        let text = format!("a{}", "ñ".repeat(1000));
+        assert!(smart_truncate(&text, 800).len() <= 804);
+    }
 }

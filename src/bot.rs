@@ -232,7 +232,7 @@ impl Bot {
                     let display = if log.len() > MATRIX_MAX_PROGRESS_CHARS {
                         format!(
                             "[...]\n{}",
-                            &log[log.len() - (MATRIX_MAX_PROGRESS_CHARS - 6)..]
+                            crate::tail_utf8(&log, MATRIX_MAX_PROGRESS_CHARS - 6)
                         )
                     } else {
                         log.clone()
@@ -252,7 +252,7 @@ impl Bot {
                 let display = if log.len() > MATRIX_MAX_PROGRESS_CHARS {
                     format!(
                         "[...]\n{}",
-                        &log[log.len() - (MATRIX_MAX_PROGRESS_CHARS - 6)..]
+                        crate::tail_utf8(&log, MATRIX_MAX_PROGRESS_CHARS - 6)
                     )
                 } else {
                     log.clone()

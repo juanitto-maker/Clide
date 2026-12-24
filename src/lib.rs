@@ -53,9 +53,33 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..boundary]
 }
 
+/// The last `max_bytes` bytes of a string, without splitting a multi-byte
+/// UTF-8 character. Returns a sub-slice of the original string.
+pub fn tail_utf8(s: &str, max_bytes: usize) -> &str {
+    let mut start = s.len().saturating_sub(max_bytes);
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const NAME: &str = env!("CARGO_PKG_NAME");
 
 pub fn version() -> String {
     format!("{} v{}", NAME, VERSION)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncation_never_splits_a_character() {
+        let s = "añ€🙂".repeat(5);
+        for n in 0..=s.len() + 1 {
+            assert!(truncate_utf8(&s, n).len() <= n.min(s.len()));
+            assert!(tail_utf8(&s, n).len() <= n.min(s.len()));
+        }
+    }
 }
