@@ -76,7 +76,10 @@ impl WorkflowExecutor {
                 command = command.replace(&format!("{{{{{}}}}}", key), value);
             }
 
-            let env = self.executor.secrets_named_in([step.command.as_str()]);
+            let env = self.executor.owner_env(
+                std::iter::once(step.command.as_str())
+                    .chain(active_vars.values().map(String::as_str)),
+            );
             let res = self.executor.execute_with_env(&command, &env).await?;
             results.push((step.name.clone(), res.clone()));
             executed_steps.push(step);
@@ -109,7 +112,9 @@ impl WorkflowExecutor {
                     cmd = cmd.replace(&format!("{{{{{}}}}}", k), v);
                 }
                 info!("Rolling back step: {}", step.name);
-                let env = self.executor.secrets_named_in([rollback_cmd.as_str()]);
+                let env = self.executor.owner_env(
+                    std::iter::once(rollback_cmd.as_str()).chain(vars.values().map(String::as_str)),
+                );
                 let _ = self.executor.execute_with_env(&cmd, &env).await;
             }
         }

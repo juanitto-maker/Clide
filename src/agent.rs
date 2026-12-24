@@ -375,6 +375,10 @@ impl Agent {
         // Conditional: SSH rules only when hosts exist
         let hosts_map = hosts::load().unwrap_or_default();
         if !hosts_map.is_empty() {
+            // The placeholders must resolve, and the addresses stay redacted,
+            // even for a host added or edited since startup.
+            hosts::inject_into_secrets(&hosts_map, &mut self.secrets);
+            self.executor.refresh_hosts(&hosts_map);
             prompt.push_str(PROMPT_SSH_RULES);
             prompt.push_str(&host_list(&hosts_map));
         }
@@ -750,10 +754,12 @@ impl Agent {
                             let exit_code = exec_result.exit_code;
                             let raw_output = exec_result.output();
 
-                            let preview = if raw_output.len() > MAX_PREVIEW_BYTES {
-                                format!("{}…", truncate_utf8(&raw_output, MAX_PREVIEW_BYTES))
+                            // Redact before cutting, so no half secret survives.
+                            let safe = scrubber::scrub(&raw_output, &self.secrets);
+                            let preview = if safe.len() > MAX_PREVIEW_BYTES {
+                                format!("{}…", truncate_utf8(&safe, MAX_PREVIEW_BYTES))
                             } else {
-                                raw_output.clone()
+                                safe
                             };
                             Self::send_progress(
                                 &progress,
@@ -865,6 +871,13 @@ impl Agent {
             env.extend(self.executor.host_env(value));
         }
 
+        // Exported variables the skill file names are passed on as well.  The
+        // model's parameters cannot ask for one.
+        let mut run_env = self
+            .executor
+            .env_named_in(skill.commands.iter().map(String::as_str));
+        run_env.extend(env.clone());
+
         for cmd_template in &skill.commands {
             // `cmd` is what runs; `shown` keeps ${KEY} literal and is the only
             // form the chat and the model ever see.
@@ -879,7 +892,7 @@ impl Agent {
                 Self::forward_live_output(live_rx, &stream_progress).await;
             });
 
-            let run = self.executor.execute_streaming_with_env(&cmd, &env, Some(live_tx));
+            let run = self.executor.execute_streaming_with_env(&cmd, &run_env, Some(live_tx));
             let res = match timeout(cmd_timeout, run).await {
                 Ok(Ok(r)) => {
                     let _ = stream_forwarder.await;
@@ -887,10 +900,12 @@ impl Agent {
                         overall_exit = r.exit_code;
                     }
                     let out = r.output();
-                    let preview = if out.len() > MAX_PREVIEW_BYTES {
-                        format!("{}…", truncate_utf8(&out, MAX_PREVIEW_BYTES))
+                    // Redact before cutting, so no half secret survives.
+                    let safe = scrubber::scrub(&out, &self.secrets);
+                    let preview = if safe.len() > MAX_PREVIEW_BYTES {
+                        format!("{}…", truncate_utf8(&safe, MAX_PREVIEW_BYTES))
                     } else {
-                        out.clone()
+                        safe
                     };
                     Self::send_progress(progress, format!("    exit:{} {}", r.exit_code, preview))
                         .await;

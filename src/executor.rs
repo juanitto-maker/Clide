@@ -45,6 +45,14 @@ pub fn is_host_key(key: &str) -> bool {
             || key == "HOST_SSH_KEY")
 }
 
+/// Variables that hold credentials although their prefix looks harmless,
+/// such as TERMUX_SSH_PASSPHRASE.
+fn is_credential_name(name: &str) -> bool {
+    ["PASSPHRASE", "PASSWORD", "TOKEN", "SECRET", "API_KEY"]
+        .iter()
+        .any(|s| name.contains(s))
+}
+
 /// True when `name` occurs in `text` as a whole word.
 fn names(text: &str, name: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -117,6 +125,36 @@ impl Executor {
             .collect()
     }
 
+    /// Everything a command the owner wrote (skill, schedule, workflow) may
+    /// see: the environment variables and the secrets it names.
+    pub fn owner_env<'a>(
+        &self,
+        texts: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, String> {
+        let texts: Vec<&str> = texts.into_iter().collect();
+        let mut env = self.env_named_in(texts.iter().copied());
+        env.extend(self.secrets_named_in(texts.iter().copied()));
+        env
+    }
+
+    /// Variables of Clide's own environment that the texts name.  They are
+    /// passed on to the shell, never pasted into a command.
+    pub fn env_named_in<'a>(
+        &self,
+        texts: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, String> {
+        let texts: Vec<&str> = texts.into_iter().collect();
+        std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .filter(|(k, _)| texts.iter().any(|t| names(t, k)))
+            .collect()
+    }
+
+    /// Take in hosts added or edited since startup.
+    pub fn refresh_hosts(&mut self, hosts: &crate::hosts::HostMap) {
+        crate::hosts::inject_into_secrets(hosts, &mut self.config.secrets);
+    }
+
     /// The SSH host variables mentioned in `text`, and nothing else.
     pub fn host_env(&self, text: &str) -> HashMap<String, String> {
         let mut env = self.secrets_named_in([text]);
@@ -154,6 +192,7 @@ impl Executor {
             name.to_str().is_some_and(|n| {
                 (SAFE_ENV_VARS.contains(&n)
                     || SAFE_ENV_PREFIXES.iter().any(|p| n.starts_with(p)))
+                    && !is_credential_name(n)
                     && !self.config.secrets.contains_key(n)
             })
         });
@@ -517,5 +556,43 @@ mod tests {
         let out = e.execute_with_env("env", &env).await.unwrap().stdout;
         assert!(out.contains("custom-secret-value"));
         assert!(!out.contains("gem-secret-value"));
+    }
+
+    #[tokio::test]
+    async fn exported_variables_reach_only_the_owners_commands() {
+        std::env::set_var("CLIDE_T_EXPORTED", "from-the-environment");
+        std::env::set_var("TERMUX_T_PASSPHRASE", "keep-me-out");
+        let config: Config = serde_yaml::from_str("gemini_api_key: \"\"\n").unwrap();
+        let executor = Executor::new(config);
+        let cmd = r#"echo "[$CLIDE_T_EXPORTED][$TERMUX_T_PASSPHRASE]""#;
+
+        let by_model = executor.execute(cmd).await.unwrap().output();
+        assert!(by_model.contains("[][]"), "{by_model}");
+
+        let env = executor.owner_env(["echo $CLIDE_T_EXPORTED"]);
+        let by_owner = executor.execute_with_env(cmd, &env).await.unwrap().output();
+        assert!(by_owner.contains("[from-the-environment][]"), "{by_owner}");
+    }
+
+    #[tokio::test]
+    async fn scheduled_skill_parameters_still_resolve() {
+        let dir = std::env::temp_dir().join(format!("clide-skill-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("t.yaml"),
+            "name: t\ndescription: t\nversion: \"1\"\ncommands:\n  - echo \"at {{host}}\"\n",
+        )
+        .unwrap();
+        let mut config: Config = serde_yaml::from_str("gemini_api_key: \"\"\n").unwrap();
+        config
+            .secrets
+            .insert("HOST_PROD_IP".into(), "10.9.8.7".into());
+        let executor = Executor::new(config);
+        let skills = crate::skills::SkillManager::new(dir.to_str().unwrap()).unwrap();
+        let params = HashMap::from([("host".to_string(), "${HOST_PROD_IP}".to_string())]);
+
+        let result = skills.execute_skill("t", &params, &executor).await.unwrap();
+        assert!(result.results[0].output().contains("at 10.9.8.7"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

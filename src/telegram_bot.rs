@@ -485,7 +485,8 @@ impl TelegramBot {
             let mut log = String::new();
             while let Some(line) = rx.recv().await {
                 log.push('\n');
-                log.push_str(&line);
+                // Redact before anything is cut: half a secret slips through.
+                log.push_str(&scrubber::scrub(&line, &live_secrets));
 
                 // Keep within Telegram's limit; scrub before displaying.
                 let display_raw = if log.len() > TG_MAX_CHARS {
@@ -499,7 +500,7 @@ impl TelegramBot {
                     .edit_message(chat_id, status_id, &format!("⚙️ Working…{}", display))
                     .await;
             }
-            log // return full (unredacted) log; caller scrubs before sending
+            log // the full log, already redacted line by line
         });
 
         // ── Stop-watcher task ─────────────────────────────────────────────────

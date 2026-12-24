@@ -206,7 +206,7 @@ fn default_blocked_patterns() -> Vec<String> {
         r"chmod\s+(-[a-zA-Z]*\s+)?[0-7]*777\s+/".to_string(),
         // chown of / or of a whole system directory (paths below them pass).
         // The regex crate has no look-ahead: a pattern using it is dropped.
-        r"\bchown\s+(?:[^\s;&|]+\s+)+/(?:(?:bin|boot|dev|etc|lib|lib64|proc|sbin|sys|usr|var)/?)?\*?(?:\s|$|[;&|])".to_string(),
+        r"\bchown[ \t]+(?:[^\s;&|]+[ \t]+)+/(?:(?:bin|boot|dev|etc|lib|lib64|proc|sbin|sys|usr|var)/?)?\*?(?:\s|$|[;&|])".to_string(),
         // Credential exfiltration
         r"curl\s+.*\bupload\b.*\b(secrets|config|\.env|\.ssh|id_rsa)".to_string(),
         r"wget\s+.*--post-file".to_string(),
@@ -574,6 +574,8 @@ mod tests {
             "chown me /tmp/file",
             "chown -R me ./dir",
             "chown me file && ls /",
+            "chown me file\ncd /",
+            "sudo chown -R me ./app\nfind / -name x",
         ] {
             assert!(!blocked(cmd), "should allow: {cmd}");
         }

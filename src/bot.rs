@@ -225,7 +225,8 @@ impl Bot {
 
             while let Some(line) = rx.recv().await {
                 log.push('\n');
-                log.push_str(&line);
+                // Redact before anything is cut: half a secret slips through.
+                log.push_str(&scrubber::scrub(&line, &live_secrets));
 
                 // Only edit the message if enough time has passed since the last edit
                 if last_edit.elapsed() >= edit_interval {

@@ -157,8 +157,14 @@ impl SkillManager {
 
         let mut results = Vec::new();
         let mut overall_success = true;
-        // A skill sees only the secrets its own commands name.
-        let env = executor.secrets_named_in(skill.commands.iter().map(String::as_str));
+        // A skill sees only what its commands and the owner's parameters name.
+        let env = executor.owner_env(
+            skill
+                .commands
+                .iter()
+                .chain(params.values())
+                .map(String::as_str),
+        );
 
         for cmd_template in &skill.commands {
             let mut command = cmd_template.clone();
